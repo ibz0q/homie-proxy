@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hmac
 import ipaddress
 import json
@@ -604,6 +605,13 @@ class ProxyInstance:
 
 # ─── HTTP view ────────────────────────────────────────────────────────────────
 
+# The ProxyInstance a request started with. A reload or removal swaps or
+# clears view.proxy_instance while requests are still running; each request
+# keeps using the settings it began with.
+_REQUEST_INSTANCE: "contextvars.ContextVar[Optional[ProxyInstance]]" = contextvars.ContextVar(
+    "homie_proxy_request_instance", default=None)
+
+
 class HomieProxyView(HomeAssistantView):
     """Proxies HTTP (and WebSocket) requests to upstream targets.
 
@@ -623,6 +631,12 @@ class HomieProxyView(HomeAssistantView):
             proxy_instance.name,
             "required" if requires_auth else "not required (token only)",
         )
+
+    @property
+    def _inst(self) -> Optional[ProxyInstance]:
+        """The instance the current request started with (see _REQUEST_INSTANCE)."""
+        inst = _REQUEST_INSTANCE.get()
+        return inst if inst is not None else self.proxy_instance
 
     # ── HTTP method dispatch ──────────────────────────────────────────────────
 
@@ -680,7 +694,7 @@ class HomieProxyView(HomeAssistantView):
                     "error": message,
                     "code": code,
                     "timestamp": datetime.now().isoformat(),
-                    "instance": self.proxy_instance.name,
+                    "instance": self._inst.name if self._inst is not None else "",
                 },
                 indent=2,
             ),
@@ -718,21 +732,23 @@ class HomieProxyView(HomeAssistantView):
         if raw and raw.lstrip("-").isdigit():
             return max(0, int(raw))
         return getattr(
-            self.proxy_instance, "stream_chunk_size", DEFAULT_STREAM_CHUNK_SIZE,
+            self._inst, "stream_chunk_size", DEFAULT_STREAM_CHUNK_SIZE,
         )
 
     # ── Core handler ──────────────────────────────────────────────────────────
 
     async def _handle(self, request: Request, method: str) -> web.Response:
         qp: Optional[Dict[str, List[str]]] = None
-        if self.proxy_instance is None:
+        inst = self.proxy_instance          # live value: decides 404 vs handle
+        if inst is None:
             # Endpoint deleted or renamed since HA started; the route can't be
             # unregistered, so answer as if it didn't exist.
             return web.json_response({"error": "No such HomieProxy endpoint"}, status=404)
+        ctx_token = _REQUEST_INSTANCE.set(inst)
         try:
             qp = self._normalise_qp(dict(request.query))
             client_ip = self._client_ip(request)
-            inst_name = self.proxy_instance.name
+            inst_name = self._inst.name
 
             # ── CORS preflight short-circuit (opt-in via ?cors_preflight=1) ──
             if method == "OPTIONS":
@@ -746,7 +762,7 @@ class HomieProxyView(HomeAssistantView):
 
             # ── Token auth first — prevents leaking access-control info ──────
             token = (qp.get("token") or [""])[0]
-            if not self.proxy_instance.is_token_valid(token):
+            if not self._inst.is_token_valid(token):
                 # WARNING: a 401 here is the canonical signal of a brute-force
                 # attempt or a leaked token being probed. Log enough to triage.
                 _LOGGER.warning(
@@ -758,7 +774,7 @@ class HomieProxyView(HomeAssistantView):
                 return self._error(401, "Invalid or missing authentication token", qp)
 
             # ── Inbound IP check ──────────────────────────────────────────────
-            if not self.proxy_instance.is_client_allowed(client_ip):
+            if not self._inst.is_client_allowed(client_ip):
                 _LOGGER.warning(
                     "homie_proxy/%s: 403 inbound IP rejected (client_ip=%s) — "
                     "valid token used from non-allowlisted network",
@@ -775,14 +791,14 @@ class HomieProxyView(HomeAssistantView):
             # logic below. Avoids a redundant urlparse() on every request.
             parsed_target = urllib.parse.urlparse(target_url)
 
-            if not await self.proxy_instance.is_target_allowed(
+            if not await self._inst.is_target_allowed(
                 target_url, _parsed=parsed_target,
             ):
                 _LOGGER.warning(
                     "homie_proxy/%s: 403 outbound URL rejected (client_ip=%s, "
                     "url=%s, mode=%s) — possible SSRF attempt",
                     inst_name, client_ip, _redact_url(target_url),
-                    self.proxy_instance.restrict_out,
+                    self._inst.restrict_out,
                 )
                 return self._error(403, "Access denied to the target URL", qp)
 
@@ -796,7 +812,7 @@ class HomieProxyView(HomeAssistantView):
                 return await self._handle_websocket(request, target_url, headers, qp)
 
             # ── Disk cache ────────────────────────────────────────────────────
-            cache = self.proxy_instance.cache
+            cache = self._inst.cache
             cache_state = "OFF"
             key = ""
             if cache is not None and method in ("GET", "HEAD"):
@@ -826,7 +842,7 @@ class HomieProxyView(HomeAssistantView):
             follow = (qp.get("follow_redirects") or ["false"])[0].lower() in ("true", "1", "yes")
 
             timeout_raw = (qp.get("timeout") or [""])[0]
-            timeout_secs = int(timeout_raw) if timeout_raw.isdigit() else self.proxy_instance.timeout
+            timeout_secs = int(timeout_raw) if timeout_raw.isdigit() else self._inst.timeout
             is_streaming = (qp.get("stream") or [""])[0] == "1"
             # No total cap: a large response may be auto-streamed (see
             # should_auto_stream) and a 2-hour video must not be cut off at
@@ -845,8 +861,8 @@ class HomieProxyView(HomeAssistantView):
             # See _follow_with_revalidation. Streaming + redirect-following
             # is rare; we don't combine them (caller can pre-resolve).
             restricted = (
-                self.proxy_instance.restrict_out != "any"
-                or bool(self.proxy_instance.allowed_hosts)
+                self._inst.restrict_out != "any"
+                or bool(self._inst.allowed_hosts)
             )
             need_manual_redirects = follow and not is_streaming and restricted
             if follow and is_streaming and restricted:
@@ -928,6 +944,9 @@ class HomieProxyView(HomeAssistantView):
         except Exception as exc:
             _LOGGER.error("Proxy error: %s", exc)
             return self._error(500, "Internal server error", qp)
+        finally:
+            # Don't let an idle keep-alive connection hold on to this instance.
+            _REQUEST_INSTANCE.reset(ctx_token)
 
     @staticmethod
     def _cached_response(
@@ -1038,14 +1057,14 @@ class HomieProxyView(HomeAssistantView):
                     )
 
                 next_url = urllib.parse.urljoin(current_url, location)
-                if not await self.proxy_instance.is_target_allowed(next_url):
+                if not await self._inst.is_target_allowed(next_url):
                     _LOGGER.warning(
                         "homie_proxy/%s: 403 redirect target rejected "
                         "(client_ip=%s, from=%s, to=%s, mode=%s) — possible "
                         "SSRF via open-redirect",
                         inst_name, client_ip,
                         _redact_url(current_url), _redact_url(next_url),
-                        self.proxy_instance.restrict_out,
+                        self._inst.restrict_out,
                     )
                     return self._error(
                         403, "Redirect target blocked by access policy", qp,

@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Add HomieProxy instance",
-        "description": "Creates an endpoint at `/api/homie_proxy/<name>`. An access token is generated and shown when you finish. For anything reachable from a dashboard, set **Allowed hostnames** and keep **Require Home Assistant authentication** on.{bad_hint}",
+        "description": "Creates an endpoint at `/api/homie_proxy/` followed by the endpoint name. An access token is generated and shown when you finish. For anything reachable from a dashboard, set **Allowed hostnames** and keep **Require Home Assistant authentication** on.{bad_hint}",
         "data": {
           "name": "Endpoint name",
           "restrict_out": "Outbound networks",
@@ -73,7 +73,7 @@
         },
         "data_description": {
           "tokens_text": "One per line, at least {min_len} characters each. Duplicates are removed.",
-          "action": "*Add a new token* and *Replace all* show the result here first; choose *Save changes* to apply it."
+          "action": "*Append a new generated token* and *Replace all tokens* only show the new list here. Nothing changes until you choose *Save changes* and submit."
         }
       },
       "restrictions": {

@@ -78,7 +78,7 @@ class FakeEntries:
         return ok
 
     async def async_reload(self, entry_id: str) -> None:
-        await self.hass.drain()
+        # Like HA: no waiting for other tasks (e.g. update listeners) first.
         await self.async_unload(entry_id)
         await integration.async_setup_entry(self.hass, self.entries[entry_id])
 
@@ -108,6 +108,18 @@ class FakeHttp:
                 self.app.router.add_route(method.upper(), view.url, make(handler))
 
 
+class FakeBus:
+    def __init__(self) -> None:
+        self.once: Dict[str, List[Callable]] = {}
+
+    def async_listen_once(self, event: str, cb: Callable) -> None:
+        self.once.setdefault(event, []).append(cb)
+
+    async def fire(self, event: str) -> None:
+        for cb in self.once.pop(event, []):
+            await cb(None)
+
+
 class FakeConfig:
     def __init__(self, base: str) -> None:
         self.config_dir = base
@@ -124,6 +136,7 @@ class FakeHass:
         self.app["hass"] = self          # HA puts hass on the app too
         self.http = FakeHttp(self.app)
         self.config_entries = FakeEntries(self)
+        self.bus = FakeBus()
         self._tasks: set = set()
 
     def create_task(self, coro):
@@ -157,9 +170,30 @@ class FakeHass:
         flow.config_entry = entry
         return flow
 
+    async def submit_form(self, step, user_input: Dict[str, Any]):
+        """Submit *user_input* to a form the way HA's frontend + flow manager
+        do: empty optional text fields are left out, number boxes send
+        floats, and the form's schema fills in defaults - then the step
+        runs with the validated data."""
+        form = await step(None)
+        assert form["type"] == "form", form
+        sent = {}
+        for marker, selector in form["data_schema"]._schema.items():
+            if marker.key not in user_input:
+                continue
+            value = user_input[marker.key]
+            if type(selector).__name__ == "NumberSelector" and isinstance(value, int) and not isinstance(value, bool):
+                value = float(value)
+            if type(selector).__name__ == "TextSelector" and value == "":
+                continue
+            sent[marker.key] = value
+        extra = set(user_input) - {m.key for m in form["data_schema"]._schema}
+        assert not extra, f"fields not on the form: {extra}"
+        return await step(form["data_schema"](sent))
+
     async def add_endpoint(self, **user_input) -> tuple:
         """Run the setup form like a user would and set the entry up."""
-        result = await self.config_flow().async_step_user(user_input)
+        result = await self.submit_form(self.config_flow().async_step_user, user_input)
         assert result["type"] == "create_entry", result
         entry = FakeEntry(result["data"], title=result["title"])
         assert await self.config_entries.async_setup(entry)

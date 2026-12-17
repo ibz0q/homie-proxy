@@ -6,6 +6,7 @@ CIDR-based access controls and token authentication.
 """
 
 import logging
+import os
 import uuid
 from datetime import datetime
 from typing import Any, Dict, List
@@ -14,7 +15,7 @@ import voluptuous as vol
 
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.exceptions import ConfigEntryNotReady
@@ -53,6 +54,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     }
     
     _LOGGER.info("HomieProxy global config: debug_requires_auth=%s", debug_requires_auth)
+
+    async def _close_pool(_event) -> None:
+        await close_shared_session()
+
+    bus = getattr(hass, "bus", None)
+    if bus is not None:
+        bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _close_pool)
     
     return True
 
@@ -115,9 +123,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.error("Failed to setup Homie Proxy instance '%s': %s", name, err)
         raise ConfigEntryNotReady from err
     
-    # Set up update listener for configuration changes
-    entry.async_on_unload(entry.add_update_listener(async_update_listener))
-    
+    # No update listener: every options page saves the entry and then
+    # reloads it, so changes are applied once, in order (unload, then setup).
     return True
 
 
@@ -134,53 +141,45 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Remove from domain data
         hass.data[DOMAIN].pop(entry.entry_id, None)
 
-    # If this was the last proxy instance, close the shared keep-alive pool.
-    # Only entry dicts count; "global_config", "views" and the debug-view
-    # markers would otherwise keep the pool open forever.
-    remaining_instances = [
-        v for v in hass.data.get(DOMAIN, {}).values()
-        if isinstance(v, dict) and "service" in v
-    ]
-    if not remaining_instances:
-        await close_shared_session()
-
+    # The shared keep-alive pool is NOT closed here: an unload is also the
+    # first half of every reload (each options save), and closing the pool
+    # would cut off downloads still streaming through the endpoint. It is
+    # closed once, when Home Assistant stops (see async_setup).
     return True
-
-
-async def async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle configuration updates."""
-    _LOGGER.info("Updating Homie Proxy instance: %s", entry.data.get("name"))
-
-    instance_data = hass.data[DOMAIN].get(entry.entry_id)
-    if not instance_data:
-        _LOGGER.error("No service instance found for entry %s", entry.entry_id)
-        return
-
-    proxy_service = instance_data["service"]
-
-    cfg = _load_entry_data(entry.data)
-    debug_requires_auth = cfg.get(
-        "debug_requires_auth",
-        hass.data[DOMAIN].get("global_config", {}).get("debug_requires_auth", True),
-    )
-
-    await proxy_service.update(
-        tokens=cfg["tokens"],
-        restrict_out=cfg["restrict_out"],
-        restrict_out_cidrs=cfg["restrict_out_cidrs"],
-        restrict_in_cidrs=cfg["restrict_in_cidrs"],
-        timeout=cfg["timeout"],
-        requires_auth=cfg["requires_auth"],
-        debug_requires_auth=debug_requires_auth,
-        stream_chunk_size=cfg["stream_chunk_size"],
-        allowed_hosts=cfg["allowed_hosts"],
-        cache=cfg["cache"],
-    )
-
-    instance_data["config"] = entry.data
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload a Homie Proxy config entry."""
     await async_unload_entry(hass, entry)
     await async_setup_entry(hass, entry) 
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Endpoint deleted: remove its disk cache files if it used the default
+    folder (a folder the user chose is left alone apart from cache files)."""
+    from .cache import CacheConfigError, DiskCache, parse_cache_config
+
+    cfg = _load_entry_data(entry.data)
+    default_dir = hass.config.path("homie_proxy_cache", cfg["name"])
+    try:
+        cache_cfg = parse_cache_config(cfg["cache"], default_directory=default_dir)
+    except CacheConfigError:
+        return
+    if not await hass.async_add_executor_job(os.path.isdir, cache_cfg.directory):
+        return
+    try:
+        cache = DiskCache(cache_cfg)
+        await cache.ensure_loaded()
+        await cache.clear()
+        if cache_cfg.directory == default_dir:
+            await hass.async_add_executor_job(_rmdir_if_empty, cache_cfg.directory)
+    except (OSError, CacheConfigError) as err:
+        _LOGGER.warning("Couldn't remove cache files in %s: %s", cache_cfg.directory, err)
+
+
+def _rmdir_if_empty(path: str) -> None:
+    for p in (os.path.join(path, ".tmp"), path):
+        try:
+            os.rmdir(p)
+        except OSError:
+            pass

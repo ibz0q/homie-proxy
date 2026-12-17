@@ -289,7 +289,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 e.data.get("name") == name
                 for e in self.hass.config_entries.async_entries(DOMAIN)
             ):
-                errors["base"] = "already_configured"
+                errors["name"] = "already_configured"
 
             mode = user_input.get("restrict_out", "any")
             out_cidrs_text = user_input.get("restrict_out_cidrs", "") or ""
@@ -326,7 +326,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     "name": name,
                     "tokens": [token],
                     "restrict_out": mode,
-                    "restrict_out_cidrs": out_cidrs,
+                    # Only "custom" uses them; don't keep stale entries.
+                    "restrict_out_cidrs": out_cidrs if mode == "custom" else [],
                     "restrict_in_cidrs": in_cidrs,
                     "allowed_hosts": allowed_hosts,
                     "requires_auth": user_input.get("requires_auth", True),
@@ -429,6 +430,9 @@ class OptionsFlow(config_entries.OptionsFlow):
             ):
                 errors["name"] = "already_configured"
 
+            if not errors and new_name != data["name"]:
+                await self._move_default_cache(data, new_name)
+
             if not errors:
                 self._persist({"name": new_name})
                 # Update the integration title shown in the UI.
@@ -457,6 +461,7 @@ class OptionsFlow(config_entries.OptionsFlow):
     ) -> config_entries.ConfigFlowResult:
         errors: Dict[str, str] = {}
         bad_hint = ""
+        preview: Optional[List[str]] = None
         data = self._data()
 
         if user_input is not None:
@@ -476,21 +481,26 @@ class OptionsFlow(config_entries.OptionsFlow):
             elif short is not None:
                 errors["tokens_text"] = "token_too_short"
                 bad_hint = _bad_hint([f"⚠ Too short ({len(short)} characters): `{_mask(short)}`"])
-            else:
+            elif action == "save":
                 self._persist({"tokens": tokens})
-                if action == "save":
-                    await self._reload()
-                    return await self.async_step_init()
-                # Regenerate flows: re-show with the new list pre-filled.
-                data = {**data, "tokens": tokens}
+                await self._reload()
+                return await self.async_step_init()
+            else:
+                # Add / replace only PREVIEW the new list; nothing changes
+                # (no client is locked out) until the user saves it.
+                preview = tokens
 
         shown = data["tokens"]
-        if errors and user_input is not None:
+        if preview is not None:
+            shown = preview
+        elif errors and user_input is not None:
             shown = _parse_token_list(user_input.get("tokens_text", "") or "")
+        # suggested_value, not default=: HA omits an emptied text box from the
+        # submission, and default= would silently put the old tokens back.
         schema = vol.Schema({
-            vol.Required(
+            vol.Optional(
                 "tokens_text",
-                default=_format_list(shown),
+                description={"suggested_value": _format_list(shown)},
             ): TOKEN_LIST_SELECTOR,
             vol.Required("action", default="save"): selector.SelectSelector(
                 selector.SelectSelectorConfig(
@@ -508,7 +518,8 @@ class OptionsFlow(config_entries.OptionsFlow):
             step_id="tokens",
             data_schema=schema,
             errors=errors,
-            description_placeholders={"count": str(len(data["tokens"])), "bad_hint": bad_hint,
+            description_placeholders={"count": str(len(data["tokens"])),
+                                      "bad_hint": bad_hint or (_bad_hint(["⚠ Not saved yet: choose *Save changes* to apply this list."]) if preview else ""),
                                       "min_len": str(MIN_TOKEN_LEN)},
         )
 
@@ -681,6 +692,14 @@ class OptionsFlow(config_entries.OptionsFlow):
                 "max_size_mb": user_input.get("max_size_mb", DEFAULT_MAX_SIZE_MB),
                 "max_file_mb": user_input.get("max_file_mb", DEFAULT_MAX_FILE_MB),
             }
+            if not raw["enabled"]:
+                # Turning the cache off must always work: don't let a bad
+                # (unused) folder block it.
+                try:
+                    parse_cache_config(raw, default_directory=default_dir)
+                except CacheConfigError as exc:
+                    if exc.field == "directory":
+                        raw["directory"] = ""
             try:
                 cfg = parse_cache_config(raw, default_directory=default_dir)
                 if cfg.enabled:
@@ -691,15 +710,26 @@ class OptionsFlow(config_entries.OptionsFlow):
                     "max_file_mb": "cache_file_too_big",
                 }.get(exc.field, "cache_invalid")
                 placeholders["error_detail"] = str(exc)
-            if not errors and user_input.get("clear_now") and os.path.isdir(cfg.directory):
+            if not errors and user_input.get("clear_now"):
+                # Clear the folder in use until now AND the one just chosen.
                 # Only the cache's own <sha256>.bin/.json files are removed.
+                folders = [cfg]
                 try:
-                    doomed = DiskCache(cfg)
-                    await doomed.ensure_loaded()
-                    await doomed.clear()
-                except (OSError, CacheConfigError) as exc:
-                    errors["base"] = "cache_clear_failed"
-                    placeholders["error_detail"] = str(exc)
+                    old = parse_cache_config(data["cache"], default_directory=default_dir)
+                    if old.directory != cfg.directory:
+                        folders.append(old)
+                except CacheConfigError:
+                    pass
+                for folder in folders:
+                    if not await self.hass.async_add_executor_job(os.path.isdir, folder.directory):
+                        continue
+                    try:
+                        doomed = DiskCache(folder)
+                        await doomed.ensure_loaded()
+                        await doomed.clear()
+                    except (OSError, CacheConfigError) as exc:
+                        errors["base"] = "cache_clear_failed"
+                        placeholders["error_detail"] = str(exc)
             if not errors:
                 stored = {k: v for k, v in raw.items() if k != "directory"}
                 if raw["directory"]:
@@ -723,6 +753,22 @@ class OptionsFlow(config_entries.OptionsFlow):
             step_id="cache", data_schema=schema, errors=errors,
             description_placeholders=placeholders,
         )
+
+    async def _move_default_cache(self, data: Dict[str, Any], new_name: str) -> None:
+        """The default cache folder is named after the endpoint; carry it
+        over on rename so the files aren't orphaned."""
+        if data["cache"].get("directory"):
+            return                      # user-chosen folder: leave it
+        old = self.hass.config.path("homie_proxy_cache", data["name"])
+        new = self.hass.config.path("homie_proxy_cache", new_name)
+
+        def move() -> None:
+            if os.path.isdir(old) and not os.path.exists(new):
+                os.replace(old, new)
+        try:
+            await self.hass.async_add_executor_job(move)
+        except OSError as err:
+            _LOGGER.warning("Couldn't move cache folder %s to %s: %s", old, new, err)
 
     def _cache_status(self) -> str:
         """One line about the running cache, for the Disk cache form."""

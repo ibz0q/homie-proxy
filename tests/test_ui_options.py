@@ -69,12 +69,17 @@ async def call(ha, name, token, url, login=False, **extra):
 
 
 async def submit(ha, entry, step, user_input):
-    """Open Configure, pick a page, submit it, then let HA apply it."""
+    """Open Configure, pick a page, submit it the way HA's frontend does."""
     flow = ha.options_flow(entry)
     assert (await flow.async_step_init())["type"] == "menu"
-    result = await getattr(flow, f"async_step_{step}")(user_input)
+    result = await ha.submit_form(getattr(flow, f"async_step_{step}"), user_input)
     await ha.drain()
     return result
+
+
+def shown(form, key):
+    m = next(m for m in form["data_schema"]._schema if m.key == key)
+    return m.description["suggested_value"] if m.description else m.default
 
 
 def token_of(entry):
@@ -111,22 +116,21 @@ async def test_setup_defaults_are_safe(ha):
     ({"restrict_out": "custom"}, "restrict_out_cidrs", "custom_requires_cidrs", None),
 ])
 async def test_setup_rejects_bad_input(ha, patch, field, error, hint):
-    result = await ha.config_flow().async_step_user({**SETUP, **patch})
+    result = await ha.submit_form(ha.config_flow().async_step_user, {**SETUP, **patch})
     assert result["type"] == "form"
     assert result["errors"] == {field: error}
     if hint:
         assert hint in result["description_placeholders"]["bad_hint"]
     # what the user typed stays in the form
-    for m in result["data_schema"]._schema:
-        if m.key in patch and m.key != "name":
-            shown = m.default if m.description is None else m.description["suggested_value"]
-            assert shown == patch[m.key]
+    for key in patch:
+        if key != "name":
+            assert shown(result, key) == patch[key]
 
 
 async def test_setup_rejects_duplicate_name(ha):
     await ha.add_endpoint(**SETUP)
-    result = await ha.config_flow().async_step_user(SETUP)
-    assert result["errors"] == {"base": "already_configured"}
+    result = await ha.submit_form(ha.config_flow().async_step_user, SETUP)
+    assert result["errors"] == {"name": "already_configured"}
 
 
 async def test_setup_hosts_and_cidrs_normalised(ha):
@@ -220,7 +224,8 @@ async def test_tokens_generate_new_previews_then_saves(ha, upstream):
     old = token_of(entry)
     res = await submit(ha, entry, "tokens", {"tokens_text": old, "action": "generate_new"})
     assert res["type"] == "form"                                           # shown before saving
-    listed = [m.default for m in res["data_schema"]._schema if m.key == "tokens_text"][0].splitlines()
+    listed = shown(res, "tokens_text").splitlines()
+    assert entry.data["tokens"] == [old]                                   # not applied yet
     assert listed[0] == old and len(listed) == 2 and len(listed[1]) >= cf.MIN_TOKEN_LEN
     res = await submit(ha, entry, "tokens", {"tokens_text": "\n".join(listed), "action": "save"})
     assert res["type"] == "menu"
@@ -230,11 +235,16 @@ async def test_tokens_generate_new_previews_then_saves(ha, upstream):
 async def test_tokens_replace_all(ha, upstream):
     entry, _ = await ha.add_endpoint(**SETUP)
     old = token_of(entry)
-    res = await submit(ha, entry, "tokens", {"tokens_text": old, "action": "regenerate_all"})
-    listed = [m.default for m in res["data_schema"]._schema if m.key == "tokens_text"][0].splitlines()
-    assert len(listed) == 1 and listed[0] != old
-    await submit(ha, entry, "tokens", {"tokens_text": listed[0], "action": "save"})
     url = str(upstream.make_url("/echo"))
+    res = await submit(ha, entry, "tokens", {"tokens_text": old, "action": "regenerate_all"})
+    listed = shown(res, "tokens_text").splitlines()
+    assert len(listed) == 1 and listed[0] != old
+    assert "Not saved yet" in res["description_placeholders"]["bad_hint"]
+    # Closing the dialog here must not lock anyone out.
+    assert entry.data["tokens"] == [old]
+    assert (await call(ha, "cams", old, url)).status == 200
+    assert (await call(ha, "cams", listed[0], url)).status == 401
+    await submit(ha, entry, "tokens", {"tokens_text": listed[0], "action": "save"})
     assert (await call(ha, "cams", old, url)).status == 401
     assert (await call(ha, "cams", listed[0], url)).status == 200
 
@@ -446,3 +456,120 @@ def test_every_error_key_has_text():
 def test_translation_file_matches_strings():
     en = json.load(open(os.path.join(ROOT, "custom_components", "homie_proxy", "translations", "en.json"), encoding="utf-8"))
     assert en == STRINGS
+
+
+# ─── Regression tests for the independent review's findings ──────────────────
+
+async def test_emptied_token_box_is_an_error_not_a_silent_restore(ha):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    res = await submit(ha, entry, "tokens", {"tokens_text": "", "action": "save"})   # field omitted
+    assert res["errors"] == {"base": "tokens_empty"}
+
+
+async def test_setup_drops_custom_cidrs_for_other_modes(ha):
+    entry, _ = await ha.add_endpoint(**{**SETUP, "restrict_out_cidrs": "10.0.0.0/8"})
+    assert entry.data["restrict_out_cidrs"] == []
+
+
+async def test_options_saves_use_reload_only(ha):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    assert entry.update_listeners == []        # no listener racing the reload
+
+
+@pytest.fixture
+async def slow_upstream(aiohttp_server):
+    import asyncio as _a
+    app = web.Application()
+
+    async def slow(req):
+        await _a.sleep(0.4)
+        return web.json_response({"slow": True})
+    app.router.add_get("/slow", slow)
+    return await aiohttp_server(app)
+
+
+@pytest.mark.parametrize("action", ["reload", "remove"])
+async def test_request_in_flight_survives_reload_and_removal(ha, slow_upstream, action):
+    import asyncio as _a
+    entry, _ = await ha.add_endpoint(**SETUP)
+    url = str(slow_upstream.make_url("/slow"))
+    pending = _a.ensure_future(call(ha, "cams", token_of(entry), url))
+    await _a.sleep(0.1)
+    if action == "reload":
+        await ha.config_entries.async_reload(entry.entry_id)
+    else:
+        await ha.config_entries.async_remove(entry.entry_id)
+    r = await pending
+    assert r.status == 200 and (await r.json())["slow"] is True
+
+
+async def test_cache_can_be_turned_off_even_with_a_bad_folder(ha):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    res = await submit(ha, entry, "cache", {**CACHE, "enabled": False, "directory": "not/absolute"})
+    assert res["type"] == "menu" and entry.data["cache"]["enabled"] is False
+
+
+async def test_clear_now_clears_old_folder_when_folder_changes(ha, upstream, tmp_path):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    await submit(ha, entry, "cache", {**CACHE, "directory": str(tmp_path / "old")})
+    await call(ha, "cams", token_of(entry), str(upstream.make_url("/echo")))
+    assert len(list((tmp_path / "old").glob("*.bin"))) == 1
+    await submit(ha, entry, "cache", {**CACHE, "directory": str(tmp_path / "new"), "clear_now": True})
+    assert list((tmp_path / "old").glob("*.bin")) == []
+
+
+async def test_rename_carries_default_cache_folder(ha, upstream, tmp_path):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    await submit(ha, entry, "cache", CACHE)
+    url = str(upstream.make_url("/echo"))
+    await call(ha, "cams", token_of(entry), url)
+    await submit(ha, entry, "rename", {"name": "cameras"})
+    assert not (tmp_path / "homie_proxy_cache" / "cams").exists()
+    assert len(list((tmp_path / "homie_proxy_cache" / "cameras").glob("*.bin"))) == 1
+    r = await call(ha, "cameras", token_of(entry), url)
+    assert r.headers["X-HomieProxy-Cache"] == "HIT"
+
+
+async def test_removing_endpoint_deletes_its_default_cache(ha, upstream, tmp_path):
+    import homie_proxy as integration
+    entry, _ = await ha.add_endpoint(**SETUP)
+    await submit(ha, entry, "cache", CACHE)
+    await call(ha, "cams", token_of(entry), str(upstream.make_url("/echo")))
+    await ha.config_entries.async_remove(entry.entry_id)
+    await integration.async_remove_entry(ha, entry)
+    assert not (tmp_path / "homie_proxy_cache" / "cams").exists()
+
+
+def _all_strings(node):
+    if isinstance(node, dict):
+        for v in node.values():
+            yield from _all_strings(v)
+    elif isinstance(node, str):
+        yield node
+
+
+def test_strings_are_valid_icu_messages():
+    """HA's frontend parses every string with intl-messageformat: `<word`
+    starts a tag, and braces must be simple {placeholder}s."""
+    for text in _all_strings(STRINGS):
+        assert not re.search(r"<[A-Za-z/]", text), f"tag-like text: {text[:80]}"
+        stripped = re.sub(r"\{\w+\}", "", text)
+        assert "{" not in stripped and "}" not in stripped, f"stray brace: {text[:80]}"
+
+
+def test_options_flow_needs_no_constructor_args_and_hacs_floor_matches():
+    cf.OptionsFlow()                                   # HA 2024.11+ supplies config_entry
+    hacs = json.load(open(os.path.join(ROOT, "hacs.json"), encoding="utf-8"))
+    year, month = (int(x) for x in hacs["homeassistant"].split(".")[:2])
+    assert (year, month) >= (2024, 11)
+
+
+async def test_upstream_pool_survives_unload_and_closes_on_ha_stop(ha, upstream):
+    from homie_proxy import proxy
+    entry, _ = await ha.add_endpoint(**SETUP)
+    await call(ha, "cams", token_of(entry), str(upstream.make_url("/echo")))
+    session = await proxy.get_shared_session()
+    await ha.config_entries.async_unload(entry.entry_id)
+    assert not session.closed
+    await ha.bus.fire("homeassistant_stop")
+    assert session.closed

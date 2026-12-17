@@ -287,16 +287,27 @@ All proxy errors return JSON:
 
 ## Installation
 
-### HACS (recommended)
+### Home Assistant Marketplace (Home Assistant 2026.11 and later)
+
+[![Open your Home Assistant instance and show HomieProxy in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=ibz0q&repository=homie-proxy&category=integration)
+
+1. **Settings → Marketplace**, search for **HomieProxy** (or use the button above), install, restart Home Assistant
+2. **Settings → Devices & services → Add integration → HomieProxy**
+
+Updates appear under **Settings → Updates**.
+
+<!-- ha-marketplace:exclude-start -->
+### HACS (older Home Assistant)
 
 1. HACS → Integrations → ⋮ → **Custom repositories**
 2. Add `https://github.com/ibz0q/homie-proxy`, category **Integration**
 3. Install **HomieProxy**, restart Home Assistant
-4. **Settings → Integrations → Add Integration → HomieProxy**
+4. **Settings → Devices & services → Add integration → HomieProxy**
 
 ### Manual
 
 Copy `custom_components/homie_proxy/` into your HA config's `custom_components/` directory, restart, then add the integration as above.
+<!-- ha-marketplace:exclude-end -->
 
 ### Standalone server
 
@@ -338,3 +349,7 @@ pytest tests/ -v
 Or `./run-tests.sh`, which creates its own virtualenv (works in Git Bash on Windows too).
 
 Open in VS Code and reopen in the devcontainer for a pre-configured HA instance at `http://localhost:8123`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

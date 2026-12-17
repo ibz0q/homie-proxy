@@ -612,7 +612,9 @@ class HomieProxyView(HomeAssistantView):
     """
 
     def __init__(self, proxy_instance: ProxyInstance, requires_auth: bool = True) -> None:
-        self.proxy_instance = proxy_instance
+        # Swapped on entry reload and set to None when the endpoint is removed
+        # or renamed (HA can't unregister a view; see HomieProxyService.setup).
+        self.proxy_instance: Optional[ProxyInstance] = proxy_instance
         self.url = f"/api/homie_proxy/{proxy_instance.name}"
         self.name = f"api:homie_proxy:{proxy_instance.name}"
         self.requires_auth = requires_auth
@@ -723,6 +725,10 @@ class HomieProxyView(HomeAssistantView):
 
     async def _handle(self, request: Request, method: str) -> web.Response:
         qp: Optional[Dict[str, List[str]]] = None
+        if self.proxy_instance is None:
+            # Endpoint deleted or renamed since HA started; the route can't be
+            # unregistered, so answer as if it didn't exist.
+            return web.json_response({"error": "No such HomieProxy endpoint"}, status=404)
         try:
             qp = self._normalise_qp(dict(request.query))
             client_ip = self._client_ip(request)
@@ -1315,18 +1321,31 @@ class HomieProxyService:
                     self.name, self.debug_requires_auth,
                 )
 
-        self.view = HomieProxyView(
-            proxy_instance=self.proxy_instance,
-            requires_auth=self.requires_auth,
-        )
-        try:
-            self.hass.http.register_view(self.view)
-        except Exception as exc:
-            if "already has OPTIONS handler" in str(exc):
-                _LOGGER.warning("OPTIONS handler conflict for '%s' (harmless)", self.name)
-            else:
-                _LOGGER.error("Failed to register view for '%s': %s", self.name, exc)
-                raise
+        # HA's router can't remove routes, and the first route registered for
+        # a URL keeps answering it. So register each URL once per HA run and,
+        # on later setups (options saved, entry reloaded, re-added after
+        # delete), point that same view at the new instance.
+        views: Dict[str, HomieProxyView] = domain_data.setdefault("views", {})
+        url = f"/api/homie_proxy/{self.name}"
+        existing = views.get(url)
+        if existing is not None:
+            existing.proxy_instance = self.proxy_instance
+            existing.requires_auth = self.requires_auth
+            self.view = existing
+        else:
+            self.view = HomieProxyView(
+                proxy_instance=self.proxy_instance,
+                requires_auth=self.requires_auth,
+            )
+            try:
+                self.hass.http.register_view(self.view)
+            except Exception as exc:
+                if "already has OPTIONS handler" in str(exc):
+                    _LOGGER.warning("OPTIONS handler conflict for '%s' (harmless)", self.name)
+                else:
+                    _LOGGER.error("Failed to register view for '%s': %s", self.name, exc)
+                    raise
+            views[url] = self.view
 
         _LOGGER.info(
             "Homie Proxy '%s' ready at /api/homie_proxy/%s — %d token(s), timeout=%ds",
@@ -1427,6 +1446,9 @@ class HomieProxyService:
     async def cleanup(self) -> None:
         """Remove service state. hass.data entry is cleaned up by __init__.py."""
         _LOGGER.info("Cleaning up Homie Proxy service: %s", self.name)
+        # Retire the URL: until another setup claims it, it answers 404.
+        if self.view is not None and self.view.proxy_instance is self.proxy_instance:
+            self.view.proxy_instance = None
         if self.proxy_instance is not None and self.proxy_instance.cache is not None:
             await self.proxy_instance.cache.close()
         # Global session pool is closed by async_unload_entry when this is

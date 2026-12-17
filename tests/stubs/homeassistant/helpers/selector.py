@@ -9,7 +9,14 @@ class _NullSelector:
     """Generic stub: accepts any args and returns itself."""
 
     def __init__(self, *args, **kwargs):
-        pass
+        # Kept so tests can inspect ranges / options a form offers.
+        self.args = args
+        self.kwargs = kwargs
+
+    @property
+    def config(self):
+        """The *SelectorConfig passed in, or None."""
+        return self.args[0] if self.args else None
 
     def __call__(self, *args, **kwargs):
         return self

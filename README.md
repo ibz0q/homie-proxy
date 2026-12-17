@@ -215,7 +215,7 @@ Each entry added through the integration UI creates one proxy instance — one U
 | Setting | Values | Default | Description |
 |---------|--------|---------|-------------|
 | **Name** | string | `external-api-route` | Path: `/api/homie_proxy/<name>` |
-| **Tokens** | list | auto-generated UUID | One or more tokens; any one is accepted |
+| **Tokens** | list | auto-generated UUID (shown when setup finishes) | One or more tokens, at least 16 characters each; any one is accepted. Delete a line to revoke it |
 | **Outbound access** | `any` / `external` / `internal` / `custom` | `any` | Which destinations are reachable |
 | **Custom CIDRs** | CIDR list | — | Allowed destination ranges when mode is `custom` |
 | **Inbound access** | CIDR list | — | Restrict which client IPs may call this instance (empty = any) |
@@ -232,6 +232,8 @@ Each entry added through the integration UI creates one proxy instance — one U
 | `external` | Public IPs only — blocks RFC 1918, loopback (`127.x`), link-local (`169.254.x`) |
 | `internal` | Private/loopback only — blocks the public internet |
 | `custom` | Only the CIDRs you list |
+
+Saving any page applies it to the running endpoint immediately. A deleted or renamed endpoint's old URL answers `404` straight away (before, it kept working until Home Assistant restarted).
 
 Token authentication always runs before access checks — an unauthenticated caller always gets 401, never a 403 that would reveal which destinations are blocked.
 

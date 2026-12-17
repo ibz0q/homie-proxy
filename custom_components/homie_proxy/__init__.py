@@ -135,9 +135,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id, None)
 
     # If this was the last proxy instance, close the shared keep-alive pool.
+    # Only entry dicts count; "global_config", "views" and the debug-view
+    # markers would otherwise keep the pool open forever.
     remaining_instances = [
-        k for k in hass.data.get(DOMAIN, {}).keys()
-        if k not in ("global_config",)
+        v for v in hass.data.get(DOMAIN, {}).values()
+        if isinstance(v, dict) and "service" in v
     ]
     if not remaining_instances:
         await close_shared_session()

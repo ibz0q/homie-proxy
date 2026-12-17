@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import re
 import uuid
 from typing import Any, Dict, List, Optional
@@ -37,7 +38,7 @@ from homeassistant.helpers import selector
 
 from .cache import (
     DEFAULT_MAX_FILE_MB, DEFAULT_MAX_SIZE_MB, DEFAULT_TTL, MAX_MB, MAX_TTL,
-    CacheConfigError, check_directory_writable, parse_cache_config,
+    CacheConfigError, DiskCache, check_directory_writable, parse_cache_config,
 )
 from .const import DOMAIN, DEFAULT_TIMEOUT
 
@@ -150,12 +151,37 @@ def _parse_cidr_list(text: str) -> List[str]:
     return parsed
 
 
+MIN_TOKEN_LEN = 16
+
+
 def _parse_token_list(text: str) -> List[str]:
-    """Parse newline / comma separated tokens. Empty lines ignored."""
+    """Parse newline / comma separated tokens. Empty lines and duplicates
+    are dropped (order kept)."""
     if not text:
         return []
-    raw = [p.strip() for p in text.replace(",", "\n").splitlines()]
-    return [r for r in raw if r]
+    out: List[str] = []
+    for item in (p.strip() for p in text.replace(",", "\n").splitlines()):
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def _short_token(tokens: List[str]) -> Optional[str]:
+    """Return the first token that is too short to be safe, else None.
+    A token is the only secret on an endpoint with HA auth off."""
+    for tok in tokens:
+        if len(tok) < MIN_TOKEN_LEN:
+            return tok
+    return None
+
+
+def _mask(token: str) -> str:
+    return token[:4] + "…" if len(token) > 4 else "…"
+
+
+def _bad_hint(lines: List[str]) -> str:
+    """Render "which entry is wrong" lines for a form description."""
+    return ("\n\n" + "\n\n".join(lines)) if lines else ""
 
 
 _HOST_PATTERN_RE = re.compile(
@@ -252,6 +278,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, user_input: Optional[Dict[str, Any]] = None
     ) -> config_entries.ConfigFlowResult:
         errors: Dict[str, str] = {}
+        bad_lines: List[str] = []
 
         if user_input is not None:
             name = (user_input.get("name") or "").strip()
@@ -275,13 +302,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 out_cidrs = _parse_cidr_list(out_cidrs_text)
             except vol.Invalid as e:
                 errors["restrict_out_cidrs"] = "invalid_cidr"
-                _LOGGER.warning("Outbound CIDR parse failed: %s", e)
+                bad_lines.append(f"⚠ Bad outbound CIDR: `{e}`")
 
             try:
                 in_cidrs = _parse_cidr_list(in_cidrs_text)
             except vol.Invalid as e:
                 errors["restrict_in_cidrs"] = "invalid_cidr"
-                _LOGGER.warning("Inbound CIDR parse failed: %s", e)
+                bad_lines.append(f"⚠ Bad inbound CIDR: `{e}`")
 
             if mode == "custom" and not out_cidrs:
                 errors["restrict_out_cidrs"] = "custom_requires_cidrs"
@@ -291,12 +318,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 allowed_hosts = _parse_host_list(user_input.get("allowed_hosts", "") or "")
             except vol.Invalid as e:
                 errors["allowed_hosts"] = "invalid_host"
-                _LOGGER.warning("Allowed host parse failed: %s", e)
+                bad_lines.append(f"⚠ Bad hostname: `{e}`")
 
             if not errors:
+                token = _generate_token()
                 data = {
                     "name": name,
-                    "tokens": [_generate_token()],
+                    "tokens": [token],
                     "restrict_out": mode,
                     "restrict_out_cidrs": out_cidrs,
                     "restrict_in_cidrs": in_cidrs,
@@ -304,7 +332,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     "requires_auth": user_input.get("requires_auth", True),
                     "timeout": int(user_input.get("timeout", DEFAULT_TIMEOUT)),
                 }
-                return self.async_create_entry(title=f"HomieProxy — {name}", data=data)
+                # Shown in HA's "Success!" dialog (config.create_entry.default)
+                # so the user has the token without digging through menus.
+                return self.async_create_entry(
+                    title=f"HomieProxy — {name}", data=data,
+                    description_placeholders={"endpoint": f"/api/homie_proxy/{name}", "token": token},
+                )
 
         # See note on the options-flow restrictions step about why the CIDR
         # fields use `suggested_value` rather than `default=`.
@@ -314,6 +347,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Required("name", default=user_input.get("name") if user_input else "external-api-route"): str,
             vol.Required("restrict_out", default=user_input.get("restrict_out") if user_input else "external"): RESTRICT_MODE_SELECTOR,
             vol.Optional(
+                "allowed_hosts",
+                description={"suggested_value": user_input.get("allowed_hosts") if user_input else ""},
+            ): CIDR_LIST_SELECTOR,
+            vol.Optional(
                 "restrict_out_cidrs",
                 description={"suggested_value": out_pref},
             ): CIDR_LIST_SELECTOR,
@@ -321,15 +358,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "restrict_in_cidrs",
                 description={"suggested_value": in_pref},
             ): CIDR_LIST_SELECTOR,
-            vol.Optional(
-                "allowed_hosts",
-                description={"suggested_value": user_input.get("allowed_hosts") if user_input else ""},
-            ): CIDR_LIST_SELECTOR,
             vol.Required("requires_auth", default=user_input.get("requires_auth", True) if user_input else True): selector.BooleanSelector(),
             vol.Required("timeout", default=user_input.get("timeout", DEFAULT_TIMEOUT) if user_input else DEFAULT_TIMEOUT): TIMEOUT_SELECTOR,
         })
 
-        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
+        return self.async_show_form(
+            step_id="user", data_schema=schema, errors=errors,
+            description_placeholders={"bad_hint": _bad_hint(bad_lines)},
+        )
 
     @staticmethod
     @callback
@@ -420,6 +456,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: Optional[Dict[str, Any]] = None
     ) -> config_entries.ConfigFlowResult:
         errors: Dict[str, str] = {}
+        bad_hint = ""
         data = self._data()
 
         if user_input is not None:
@@ -433,8 +470,12 @@ class OptionsFlow(config_entries.OptionsFlow):
                 tokens = [_generate_token()]
             # else: action == "save" → keep tokens as parsed
 
+            short = _short_token(tokens)
             if not tokens:
                 errors["base"] = "tokens_empty"
+            elif short is not None:
+                errors["tokens_text"] = "token_too_short"
+                bad_hint = _bad_hint([f"⚠ Too short ({len(short)} characters): `{_mask(short)}`"])
             else:
                 self._persist({"tokens": tokens})
                 if action == "save":
@@ -443,10 +484,13 @@ class OptionsFlow(config_entries.OptionsFlow):
                 # Regenerate flows: re-show with the new list pre-filled.
                 data = {**data, "tokens": tokens}
 
+        shown = data["tokens"]
+        if errors and user_input is not None:
+            shown = _parse_token_list(user_input.get("tokens_text", "") or "")
         schema = vol.Schema({
             vol.Required(
                 "tokens_text",
-                default=_format_list(data["tokens"]),
+                default=_format_list(shown),
             ): TOKEN_LIST_SELECTOR,
             vol.Required("action", default="save"): selector.SelectSelector(
                 selector.SelectSelectorConfig(
@@ -464,7 +508,8 @@ class OptionsFlow(config_entries.OptionsFlow):
             step_id="tokens",
             data_schema=schema,
             errors=errors,
-            description_placeholders={"count": str(len(data["tokens"]))},
+            description_placeholders={"count": str(len(data["tokens"])), "bad_hint": bad_hint,
+                                      "min_len": str(MIN_TOKEN_LEN)},
         )
 
     # ── Restrictions ─────────────────────────────────────────────────────────
@@ -582,7 +627,7 @@ class OptionsFlow(config_entries.OptionsFlow):
             bad_lines.append(f"⚠ Bad inbound CIDR: `{bad_in_cidr}`")
         if bad_host:
             bad_lines.append(f"⚠ Bad hostname: `{bad_host}`")
-        bad_hint = ("\n\n" + "\n\n".join(bad_lines)) if bad_lines else ""
+        bad_hint = _bad_hint(bad_lines)
 
         return self.async_show_form(
             step_id="restrictions",
@@ -625,7 +670,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         default_dir = self.hass.config.path("homie_proxy_cache", data["name"])
         current = data["cache"]
         errors: Dict[str, str] = {}
-        placeholders = {"default_directory": default_dir, "error_detail": ""}
+        placeholders = {"default_directory": default_dir, "error_detail": "",
+                        "status": self._cache_status()}
 
         if user_input is not None:
             raw = {
@@ -645,6 +691,15 @@ class OptionsFlow(config_entries.OptionsFlow):
                     "max_file_mb": "cache_file_too_big",
                 }.get(exc.field, "cache_invalid")
                 placeholders["error_detail"] = str(exc)
+            if not errors and user_input.get("clear_now") and os.path.isdir(cfg.directory):
+                # Only the cache's own <sha256>.bin/.json files are removed.
+                try:
+                    doomed = DiskCache(cfg)
+                    await doomed.ensure_loaded()
+                    await doomed.clear()
+                except (OSError, CacheConfigError) as exc:
+                    errors["base"] = "cache_clear_failed"
+                    placeholders["error_detail"] = str(exc)
             if not errors:
                 stored = {k: v for k, v in raw.items() if k != "directory"}
                 if raw["directory"]:
@@ -662,11 +717,22 @@ class OptionsFlow(config_entries.OptionsFlow):
             vol.Required("ttl", default=current.get("ttl", DEFAULT_TTL)): CACHE_TTL_SELECTOR,
             vol.Required("max_size_mb", default=current.get("max_size_mb", DEFAULT_MAX_SIZE_MB)): CACHE_MB_SELECTOR,
             vol.Required("max_file_mb", default=current.get("max_file_mb", DEFAULT_MAX_FILE_MB)): CACHE_MB_SELECTOR,
+            vol.Required("clear_now", default=False): selector.BooleanSelector(),
         })
         return self.async_show_form(
             step_id="cache", data_schema=schema, errors=errors,
             description_placeholders=placeholders,
         )
+
+    def _cache_status(self) -> str:
+        """One line about the running cache, for the Disk cache form."""
+        svc = (self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id) or {}).get("service")
+        cache = getattr(getattr(svc, "proxy_instance", None), "cache", None)
+        if cache is None:
+            return "Currently **off**."
+        st = cache.stats()
+        return (f"Currently **on**: {st['entries']} file(s), {st['size_mb']} MB of {st['max_size_mb']} MB, "
+                f"{st['hits']} hit(s) and {st['misses']} miss(es) since Home Assistant started.")
 
     # ── Read-only info ───────────────────────────────────────────────────────
 

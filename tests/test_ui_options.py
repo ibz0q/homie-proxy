@@ -1,0 +1,448 @@
+"""Every option in HomieProxy's Home Assistant UI, end to end.
+
+For each field of the setup form and of every options page this checks:
+  1. bad input is refused with the right error, and the bad entry is named;
+  2. good input is saved in the shape the integration reads back;
+  3. after HA's update listener + reload, the RUNNING endpoint behaves
+     accordingly - checked with real HTTP requests through the proxy.
+Plus: every form field has a label and a help line in strings.json, every
+{placeholder} used in a description is supplied, and strings.json matches
+translations/en.json.
+
+The HA side is tests/fake_ha.py (see its docstring for what it models).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+
+import pytest
+from aiohttp import web
+
+from fake_ha import HA_LOGIN, FakeEntry, start_ha
+
+from homie_proxy import config_flow as cf
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STRINGS = json.load(open(os.path.join(ROOT, "custom_components", "homie_proxy", "strings.json"), encoding="utf-8"))
+BIG = bytes(range(256)) * 8192            # 2 MB, streamed
+
+
+# ─── fixtures ────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+async def upstream(aiohttp_server):
+    app = web.Application()
+
+    async def echo(req):
+        return web.json_response({"ok": True, "path": req.path})
+
+    async def big(req):
+        return web.Response(body=BIG, headers={"Content-Type": "video/mp4"})
+
+    app.router.add_get("/echo", echo)
+    app.router.add_get("/big.mp4", big)
+    return await aiohttp_server(app)
+
+
+@pytest.fixture
+async def ha(tmp_path, aiohttp_client):
+    hass = await start_ha(tmp_path)
+    hass.client = await aiohttp_client(hass.app)
+    yield hass
+    await hass.drain()
+    for entry_id in list(hass.config_entries.entries):
+        await hass.config_entries.async_unload(entry_id)
+
+
+SETUP = {
+    "name": "cams", "restrict_out": "internal", "allowed_hosts": "", "restrict_out_cidrs": "",
+    "restrict_in_cidrs": "", "requires_auth": False, "timeout": 60,
+}
+
+
+async def call(ha, name, token, url, login=False, **extra):
+    params = {"token": token, "url": url, **extra}
+    return await ha.client.get(f"/api/homie_proxy/{name}", params=params,
+                               headers=HA_LOGIN if login else None)
+
+
+async def submit(ha, entry, step, user_input):
+    """Open Configure, pick a page, submit it, then let HA apply it."""
+    flow = ha.options_flow(entry)
+    assert (await flow.async_step_init())["type"] == "menu"
+    result = await getattr(flow, f"async_step_{step}")(user_input)
+    await ha.drain()
+    return result
+
+
+def token_of(entry):
+    return entry.data["tokens"][0]
+
+
+# ─── Setup form ──────────────────────────────────────────────────────────────
+
+async def test_setup_creates_working_endpoint_and_shows_token(ha, upstream):
+    entry, result = await ha.add_endpoint(**SETUP)
+    token = token_of(entry)
+    assert result["title"] == "HomieProxy — cams"
+    assert result["description_placeholders"] == {"endpoint": "/api/homie_proxy/cams", "token": token}
+    assert "{token}" in STRINGS["config"]["create_entry"]["default"]
+    r = await call(ha, "cams", token, str(upstream.make_url("/echo")))
+    assert r.status == 200 and (await r.json())["ok"]
+
+
+async def test_setup_defaults_are_safe(ha):
+    form = await ha.config_flow().async_step_user()
+    defaults = {m.key: m.default for m in form["data_schema"]._schema}
+    assert defaults["restrict_out"] == "external"
+    assert defaults["requires_auth"] is True
+
+
+@pytest.mark.parametrize("patch, field, error, hint", [
+    ({"name": "x"}, "name", "invalid_name", None),
+    ({"name": "has space"}, "name", "invalid_name_chars", None),
+    ({"name": "a/b"}, "name", "invalid_name_chars", None),
+    ({"restrict_out_cidrs": "10.0.0.0/8\nnot-a-cidr"}, "restrict_out_cidrs", "invalid_cidr", "not-a-cidr"),
+    ({"restrict_in_cidrs": "300.1.1.1"}, "restrict_in_cidrs", "invalid_cidr", "300.1.1.1"),
+    ({"allowed_hosts": "good.com\nbad host"}, "allowed_hosts", "invalid_host", "bad host"),
+    ({"allowed_hosts": "http://x.com"}, "allowed_hosts", "invalid_host", "http://x.com"),
+    ({"restrict_out": "custom"}, "restrict_out_cidrs", "custom_requires_cidrs", None),
+])
+async def test_setup_rejects_bad_input(ha, patch, field, error, hint):
+    result = await ha.config_flow().async_step_user({**SETUP, **patch})
+    assert result["type"] == "form"
+    assert result["errors"] == {field: error}
+    if hint:
+        assert hint in result["description_placeholders"]["bad_hint"]
+    # what the user typed stays in the form
+    for m in result["data_schema"]._schema:
+        if m.key in patch and m.key != "name":
+            shown = m.default if m.description is None else m.description["suggested_value"]
+            assert shown == patch[m.key]
+
+
+async def test_setup_rejects_duplicate_name(ha):
+    await ha.add_endpoint(**SETUP)
+    result = await ha.config_flow().async_step_user(SETUP)
+    assert result["errors"] == {"base": "already_configured"}
+
+
+async def test_setup_hosts_and_cidrs_normalised(ha):
+    entry, _ = await ha.add_endpoint(**{**SETUP, "name": "n2", "restrict_out": "custom",
+                                        "restrict_out_cidrs": "10.0.0.0/8, 192.168.1.0/24",
+                                        "allowed_hosts": "Example.COM.\n*.Cams.local\n\n"})
+    assert entry.data["restrict_out_cidrs"] == ["10.0.0.0/8", "192.168.1.0/24"]
+    assert entry.data["allowed_hosts"] == ["example.com", "*.cams.local"]
+
+
+# ─── Options: outbound networks / CIDRs / hosts / inbound ────────────────────
+
+@pytest.mark.parametrize("mode, cidrs, expected", [
+    ("any", "", 200),
+    ("internal", "", 200),             # 127.0.0.1 is internal
+    ("external", "", 403),
+    ("custom", "127.0.0.0/8", 200),
+    ("custom", "10.0.0.0/8", 403),
+])
+async def test_outbound_mode_applies(ha, upstream, mode, cidrs, expected):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    res = await submit(ha, entry, "restrictions", {"restrict_out": mode, "restrict_out_cidrs": cidrs})
+    assert res["type"] == "menu"
+    r = await call(ha, "cams", token_of(entry), str(upstream.make_url("/echo")))
+    assert r.status == expected
+
+
+async def test_custom_cidrs_cleared_when_mode_changes(ha):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    await submit(ha, entry, "restrictions", {"restrict_out": "custom", "restrict_out_cidrs": "10.0.0.0/8"})
+    assert entry.data["restrict_out_cidrs"] == ["10.0.0.0/8"]
+    await submit(ha, entry, "restrictions", {"restrict_out": "internal", "restrict_out_cidrs": "10.0.0.0/8"})
+    assert entry.data["restrict_out_cidrs"] == []
+
+
+async def test_allowed_hosts_applies(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    via_name = f"http://localhost:{upstream.port}/echo"
+    via_ip = f"http://127.0.0.1:{upstream.port}/echo"
+    await submit(ha, entry, "restrictions", {"restrict_out": "internal", "allowed_hosts": "localhost"})
+    assert (await call(ha, "cams", token_of(entry), via_name)).status == 200
+    assert (await call(ha, "cams", token_of(entry), via_ip)).status == 403
+    await submit(ha, entry, "restrictions", {"restrict_out": "internal"})       # field emptied
+    assert entry.data["allowed_hosts"] == []
+    assert (await call(ha, "cams", token_of(entry), via_ip)).status == 200
+
+
+async def test_inbound_allow_list_applies(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    url = str(upstream.make_url("/echo"))
+    await submit(ha, entry, "restrictions", {"restrict_out": "internal", "restrict_in_cidrs": "10.0.0.0/8"})
+    assert (await call(ha, "cams", token_of(entry), url)).status == 403
+    await submit(ha, entry, "restrictions", {"restrict_out": "internal", "restrict_in_cidrs": "127.0.0.1/32"})
+    assert (await call(ha, "cams", token_of(entry), url)).status == 200
+
+
+@pytest.mark.parametrize("patch, field, error, hint", [
+    ({"restrict_out_cidrs": "nope"}, "restrict_out_cidrs", "invalid_cidr", "nope"),
+    ({"restrict_in_cidrs": "1.2.3.4/99"}, "restrict_in_cidrs", "invalid_cidr", "1.2.3.4/99"),
+    ({"allowed_hosts": "-bad.com"}, "allowed_hosts", "invalid_host", "-bad.com"),
+    ({"restrict_out": "custom"}, "restrict_out_cidrs", "custom_requires_cidrs", None),
+])
+async def test_restrictions_reject_bad_input_and_keep_old_settings(ha, upstream, patch, field, error, hint):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    before = dict(entry.data)
+    res = await submit(ha, entry, "restrictions", {"restrict_out": "internal", **patch})
+    assert res["type"] == "form" and res["errors"] == {field: error}
+    if hint:
+        assert hint in res["description_placeholders"]["bad_hint"]
+    assert entry.data == before
+    assert (await call(ha, "cams", token_of(entry), str(upstream.make_url("/echo")))).status == 200
+
+
+# ─── Options: tokens ─────────────────────────────────────────────────────────
+
+async def test_tokens_edit_add_revoke(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    url = str(upstream.make_url("/echo"))
+    old = token_of(entry)
+    new = "my-own-long-token-123456"
+    await submit(ha, entry, "tokens", {"tokens_text": f"{old}\n{new}\n{new}", "action": "save"})
+    assert entry.data["tokens"] == [old, new]                              # duplicate dropped
+    assert (await call(ha, "cams", new, url)).status == 200
+    await submit(ha, entry, "tokens", {"tokens_text": new, "action": "save"})   # revoke old
+    assert (await call(ha, "cams", old, url)).status == 401
+    assert (await call(ha, "cams", new, url)).status == 200
+
+
+async def test_tokens_generate_new_previews_then_saves(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    old = token_of(entry)
+    res = await submit(ha, entry, "tokens", {"tokens_text": old, "action": "generate_new"})
+    assert res["type"] == "form"                                           # shown before saving
+    listed = [m.default for m in res["data_schema"]._schema if m.key == "tokens_text"][0].splitlines()
+    assert listed[0] == old and len(listed) == 2 and len(listed[1]) >= cf.MIN_TOKEN_LEN
+    res = await submit(ha, entry, "tokens", {"tokens_text": "\n".join(listed), "action": "save"})
+    assert res["type"] == "menu"
+    assert (await call(ha, "cams", listed[1], str(upstream.make_url("/echo")))).status == 200
+
+
+async def test_tokens_replace_all(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    old = token_of(entry)
+    res = await submit(ha, entry, "tokens", {"tokens_text": old, "action": "regenerate_all"})
+    listed = [m.default for m in res["data_schema"]._schema if m.key == "tokens_text"][0].splitlines()
+    assert len(listed) == 1 and listed[0] != old
+    await submit(ha, entry, "tokens", {"tokens_text": listed[0], "action": "save"})
+    url = str(upstream.make_url("/echo"))
+    assert (await call(ha, "cams", old, url)).status == 401
+    assert (await call(ha, "cams", listed[0], url)).status == 200
+
+
+@pytest.mark.parametrize("text, field, error", [
+    ("", "base", "tokens_empty"),
+    ("\n , \n", "base", "tokens_empty"),
+    ("short", "tokens_text", "token_too_short"),
+    ("a-perfectly-fine-long-token\nabc", "tokens_text", "token_too_short"),
+])
+async def test_tokens_reject_bad_input(ha, upstream, text, field, error):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    old = token_of(entry)
+    res = await submit(ha, entry, "tokens", {"tokens_text": text, "action": "save"})
+    assert res["errors"] == {field: error}
+    if error == "token_too_short":
+        hint = res["description_placeholders"]["bad_hint"]
+        assert "Too short" in hint and "abc" not in hint.replace("abc…", "")   # masked, not printed
+    assert entry.data["tokens"] == [old]
+    assert (await call(ha, "cams", old, str(upstream.make_url("/echo")))).status == 200
+
+
+# ─── Options: authentication, timeout & streaming ────────────────────────────
+
+SETTINGS = {"requires_auth": False, "debug_requires_auth": True, "timeout": 60, "stream_chunk_size": 0}
+
+
+async def test_requires_auth_applies(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    url = str(upstream.make_url("/echo"))
+    assert (await call(ha, "cams", token_of(entry), url)).status == 200
+    await submit(ha, entry, "settings", {**SETTINGS, "requires_auth": True})
+    assert (await call(ha, "cams", token_of(entry), url)).status == 401              # no HA login
+    assert (await call(ha, "cams", token_of(entry), url, login=True)).status == 200  # HA login
+    await submit(ha, entry, "settings", SETTINGS)
+    assert (await call(ha, "cams", token_of(entry), url)).status == 200
+
+
+async def test_debug_page_auth_applies(ha):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    assert (await ha.client.get("/api/homie_proxy/debug")).status == 401
+    await submit(ha, entry, "settings", {**SETTINGS, "debug_requires_auth": False})
+    r = await ha.client.get("/api/homie_proxy/debug")
+    assert r.status == 200
+    assert "cams" in json.dumps(await r.json())
+    await submit(ha, entry, "settings", SETTINGS)
+    assert (await ha.client.get("/api/homie_proxy/debug")).status == 401
+
+
+async def test_timeout_and_chunk_size_applied_to_live_endpoint(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    await submit(ha, entry, "settings", {**SETTINGS, "timeout": 1234.0, "stream_chunk_size": 65536.0})
+    assert entry.data["timeout"] == 1234 and entry.data["stream_chunk_size"] == 65536
+    live = ha.data["homie_proxy"]["views"]["/api/homie_proxy/cams"].proxy_instance
+    assert live.timeout == 1234 and live.stream_chunk_size == 65536
+    r = await call(ha, "cams", token_of(entry), str(upstream.make_url("/big.mp4")))
+    assert r.status == 200 and await r.read() == BIG                    # streams with the new size
+
+
+def test_number_fields_have_sane_bounds():
+    assert (cf.TIMEOUT_SELECTOR.config.kwargs["min"], cf.TIMEOUT_SELECTOR.config.kwargs["max"]) == (30, 3600)
+    assert cf.STREAM_CHUNK_SIZE_SELECTOR.config.kwargs["min"] == 0
+    assert cf.CACHE_TTL_SELECTOR.config.kwargs["min"] == 1
+    assert cf.CACHE_MB_SELECTOR.config.kwargs["min"] == 1
+
+
+# ─── Options: rename ─────────────────────────────────────────────────────────
+
+async def test_rename_moves_url_and_retires_old_one(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    url = str(upstream.make_url("/echo"))
+    res = await submit(ha, entry, "rename", {"name": "cameras"})
+    assert res["type"] == "menu"
+    assert entry.title == "HomieProxy — cameras"
+    assert (await call(ha, "cameras", token_of(entry), url)).status == 200
+    assert (await call(ha, "cams", token_of(entry), url)).status == 404
+
+
+@pytest.mark.parametrize("name, error", [("x", "invalid_name"), ("bad name", "invalid_name_chars"),
+                                         ("other", "already_configured")])
+async def test_rename_rejects_bad_names(ha, name, error):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    await ha.add_endpoint(**{**SETUP, "name": "other"})
+    res = await submit(ha, entry, "rename", {"name": name})
+    assert res["errors"] == {"name": error}
+    assert entry.data["name"] == "cams"
+
+
+# ─── Options: disk cache ─────────────────────────────────────────────────────
+
+CACHE = {"enabled": True, "ttl": 3600, "max_size_mb": 100, "max_file_mb": 50, "clear_now": False}
+
+
+async def test_cache_on_off_and_clear(ha, upstream, tmp_path):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    url = str(upstream.make_url("/echo"))
+    r = await call(ha, "cams", token_of(entry), url)
+    assert "X-HomieProxy-Cache" not in r.headers                         # off by default
+
+    res = await submit(ha, entry, "cache", {**CACHE, "directory": str(tmp_path / "c")})
+    assert res["type"] == "menu"
+    assert (await call(ha, "cams", token_of(entry), url)).headers["X-HomieProxy-Cache"] == "MISS"
+    assert (await call(ha, "cams", token_of(entry), url)).headers["X-HomieProxy-Cache"] == "HIT"
+    assert len(list((tmp_path / "c").glob("*.bin"))) == 1
+
+    form = await ha.options_flow(entry).async_step_cache()
+    assert "1 file(s)" in form["description_placeholders"]["status"]
+
+    (tmp_path / "c" / "keep-me.txt").write_text("not the cache's")
+    await submit(ha, entry, "cache", {**CACHE, "directory": str(tmp_path / "c"), "clear_now": True})
+    assert list((tmp_path / "c").glob("*.bin")) == []
+    assert (tmp_path / "c" / "keep-me.txt").exists()
+    assert (await call(ha, "cams", token_of(entry), url)).headers["X-HomieProxy-Cache"] == "MISS"
+
+    await submit(ha, entry, "cache", {**CACHE, "enabled": False, "directory": str(tmp_path / "c")})
+    assert "X-HomieProxy-Cache" not in (await call(ha, "cams", token_of(entry), url)).headers
+
+
+async def test_cache_ttl_applies(ha, upstream, tmp_path):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    await submit(ha, entry, "cache", {**CACHE, "ttl": 1})
+    live = ha.data["homie_proxy"]["views"]["/api/homie_proxy/cams"].proxy_instance
+    assert live.cache.config.ttl == 1
+    assert live.cache.config.directory == os.path.join(str(tmp_path), "homie_proxy_cache", "cams")
+
+
+@pytest.mark.parametrize("patch, field, error", [
+    ({"directory": "relative/dir"}, "directory", "cache_dir_invalid"),
+    ({"max_size_mb": 10, "max_file_mb": 20}, "max_file_mb", "cache_file_too_big"),
+    ({"ttl": 0}, "ttl", "cache_invalid"),
+])
+async def test_cache_rejects_bad_input(ha, patch, field, error):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    res = await submit(ha, entry, "cache", {**CACHE, **patch})
+    assert res["errors"] == {field: error}
+    assert res["description_placeholders"]["error_detail"]
+    assert "cache" not in entry.data or not entry.data["cache"]
+
+
+# ─── Options: info page and endpoint removal ─────────────────────────────────
+
+async def test_info_page_reflects_settings(ha, tmp_path):
+    entry, _ = await ha.add_endpoint(**{**SETUP, "allowed_hosts": "cams.local"})
+    await submit(ha, entry, "cache", {**CACHE, "directory": str(tmp_path / "c")})
+    res = await ha.options_flow(entry).async_step_info()
+    ph = res["description_placeholders"]
+    assert ph["endpoint"].endswith("/api/homie_proxy/cams")
+    assert ph["allowed_hosts"] == "cams.local"
+    assert ph["cache"].startswith("on - ")
+
+
+async def test_removed_endpoint_stops_answering(ha, upstream):
+    entry, _ = await ha.add_endpoint(**SETUP)
+    url = str(upstream.make_url("/echo"))
+    assert (await call(ha, "cams", token_of(entry), url)).status == 200
+    await ha.config_entries.async_remove(entry.entry_id)
+    assert (await call(ha, "cams", token_of(entry), url)).status == 404
+    entry2, _ = await ha.add_endpoint(**SETUP)                             # re-add: same URL works again
+    assert (await call(ha, "cams", token_of(entry), url)).status == 401  # old token is gone
+    assert (await call(ha, "cams", token_of(entry2), url)).status == 200
+
+
+# ─── Strings: every field labelled and explained, placeholders supplied ──────
+
+def _placeholders(text):
+    return set(re.findall(r"\{(\w+)\}", text))
+
+
+async def _all_forms(ha, tmp_path):
+    flow = ha.config_flow()
+    forms = {("config", "user"): await flow.async_step_user()}
+    entry, _ = await ha.add_endpoint(**SETUP)
+    opts = ha.options_flow(entry)
+    for step in ("rename", "tokens", "restrictions", "settings", "cache", "info"):
+        forms[("options", step)] = await getattr(opts, f"async_step_{step}")()
+    return forms
+
+
+async def test_every_field_has_label_and_help(ha, tmp_path):
+    for (section, step), form in (await _all_forms(ha, tmp_path)).items():
+        texts = STRINGS[section]["step"][step]
+        for m in form["data_schema"]._schema:
+            assert m.key in texts.get("data", {}), f"{section}.{step}: no label for {m.key}"
+            assert texts.get("data_description", {}).get(m.key), f"{section}.{step}: no help for {m.key}"
+
+
+async def test_every_placeholder_is_supplied(ha, tmp_path):
+    for (section, step), form in (await _all_forms(ha, tmp_path)).items():
+        texts = STRINGS[section]["step"][step]
+        used = _placeholders(texts.get("description", ""))
+        for help_text in texts.get("data_description", {}).values():
+            used |= _placeholders(help_text)
+        missing = used - set(form["description_placeholders"])
+        assert not missing, f"{section}.{step} uses {missing} but the form doesn't supply them"
+
+
+def test_menu_lists_every_page():
+    assert set(STRINGS["options"]["step"]["init"]["menu_options"]) == {
+        "rename", "tokens", "restrictions", "settings", "cache", "info"}
+
+
+def test_every_error_key_has_text():
+    src = open(os.path.join(ROOT, "custom_components", "homie_proxy", "config_flow.py"), encoding="utf-8").read()
+    keys = set(re.findall(r'errors\[[^\]]+\] = "(\w+)"', src)) | set(re.findall(r'"(cache_\w+)"', src))
+    known = set(STRINGS["config"]["error"]) | set(STRINGS["options"]["error"])
+    assert keys - known == set()
+
+
+def test_translation_file_matches_strings():
+    en = json.load(open(os.path.join(ROOT, "custom_components", "homie_proxy", "translations", "en.json"), encoding="utf-8"))
+    assert en == STRINGS

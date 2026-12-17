@@ -437,6 +437,7 @@ class _FakeHass:
     def __init__(self, base, entry):
         self.config = type("C", (), {"path": staticmethod(lambda *p: os.path.join(base, *p))})()
         self.config_entries = _FakeEntries(entry)
+        self.data = {}
 
     async def async_add_executor_job(self, fn, *args):
         return fn(*args)

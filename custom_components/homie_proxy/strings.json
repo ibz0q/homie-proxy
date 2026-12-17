@@ -3,29 +3,41 @@
     "step": {
       "user": {
         "title": "Add HomieProxy instance",
-        "description": "Create a new HTTP proxy endpoint. An initial access token will be generated automatically — you can manage tokens later via the integration's Configure dialog.",
+        "description": "Creates an endpoint at `/api/homie_proxy/<name>`. An access token is generated and shown when you finish. For anything reachable from a dashboard, set **Allowed hostnames** and keep **Require Home Assistant authentication** on.{bad_hint}",
         "data": {
           "name": "Endpoint name",
-          "restrict_out": "Outbound network restrictions",
-          "restrict_out_cidrs": "Custom outbound CIDRs (one per line, only used when 'Custom CIDR list' is selected)",
-          "restrict_in_cidrs": "Inbound IP CIDR allow-list (one per line, blank = allow any)",
-          "requires_auth": "Require Home Assistant authentication on top of the token",
-          "timeout": "Request timeout (seconds)",
-          "allowed_hosts": "Allowed hostnames (one per line, e.g. sylvan.apple.com or *.example.com; blank = any host)"
+          "restrict_out": "Outbound networks",
+          "allowed_hosts": "Allowed hostnames",
+          "restrict_out_cidrs": "Custom outbound CIDRs",
+          "restrict_in_cidrs": "Inbound IP allow-list",
+          "requires_auth": "Require Home Assistant authentication",
+          "timeout": "Request timeout"
+        },
+        "data_description": {
+          "name": "Last part of the URL. Letters, digits, `-`, `_` and `.`; 2–64 characters.",
+          "restrict_out": "Which networks the proxy may call. **External** = public internet only (blocks your LAN and Home Assistant itself). **Internal** = LAN only. **Custom** = only the CIDRs below.",
+          "restrict_out_cidrs": "Only used with *Custom CIDR list*, e.g. `192.168.1.0/24`. One per line. Cleared when another mode is saved.",
+          "restrict_in_cidrs": "Only clients from these ranges may use the endpoint, e.g. `192.168.1.0/24`. One per line. Empty = anyone who has a token.",
+          "allowed_hosts": "Only these target hosts can be reached, also after redirects. `example.com` matches exactly; `*.example.com` matches its subdomains. Leave empty to allow any host.",
+          "requires_auth": "Callers also need a Home Assistant login or a signed URL (`auth/sign_path`), so a leaked token alone is useless. Turn off only for devices that can't log in.",
+          "timeout": "How long to wait for the target to connect or send data (30–3600 seconds). Callers can lower it per request with `timeout=`."
         }
       }
     },
     "error": {
       "invalid_name": "Name must be 2–64 characters",
       "invalid_name_chars": "Name may only contain letters, digits, hyphen, underscore, and dot",
-      "invalid_cidr": "Invalid CIDR entry",
+      "invalid_cidr": "Invalid CIDR (see the highlighted entry above)",
       "custom_requires_cidrs": "Custom mode requires at least one CIDR",
       "already_configured": "An endpoint with this name already exists",
       "unknown": "Unexpected error",
-      "invalid_host": "Invalid hostname entry"
+      "invalid_host": "Invalid hostname (see the highlighted entry above)"
     },
     "abort": {
       "already_configured": "An endpoint with this name already exists"
+    },
+    "create_entry": {
+      "default": "Endpoint **{endpoint}** is ready.\n\nAccess token:\n\n`{token}`\n\nCopy it now. You can see and change tokens later under **Configure → Manage access tokens**."
     }
   },
   "options": {
@@ -37,7 +49,7 @@
           "rename": "Rename endpoint",
           "tokens": "Manage access tokens",
           "restrictions": "Network restrictions",
-          "settings": "Auth, timeout & streaming",
+          "settings": "Authentication, timeout & streaming",
           "cache": "Disk cache",
           "info": "Endpoint info (with help + examples)"
         }
@@ -47,45 +59,73 @@
         "description": "Current name: **{current_name}**\n\nThe name is the last segment of the endpoint URL — i.e. the part after `/api/homie_proxy/`. Changing it immediately updates the endpoint URL, so update any clients that reference the old name.",
         "data": {
           "name": "New endpoint name"
+        },
+        "data_description": {
+          "name": "Letters, digits, `-`, `_` and `.`; 2–64 characters. Clients using the old URL stop working."
         }
       },
       "tokens": {
         "title": "Manage access tokens",
-        "description": "Currently {count} token(s). Edit the list (one per line) or pick an action below. Choosing an action other than 'Save changes' will append/replace tokens — pick 'Save changes' afterward to persist the result.",
+        "description": "Currently {count} token(s); any one of them is accepted. To revoke a token, delete its line and save.{bad_hint}",
         "data": {
-          "tokens_text": "Tokens (one per line)",
-          "action": "Action"
+          "tokens_text": "Tokens",
+          "action": "When I submit"
+        },
+        "data_description": {
+          "tokens_text": "One per line, at least {min_len} characters each. Duplicates are removed.",
+          "action": "*Add a new token* and *Replace all* show the result here first; choose *Save changes* to apply it."
         }
       },
       "restrictions": {
         "title": "Network restrictions",
-        "description": "Outbound mode controls which target URLs the proxy will call. 'Custom CIDR list' uses the outbound CIDRs below; the other modes ignore *and clear* that field on save, so stale entries don't sit around. Inbound CIDRs limit which client IPs may reach this endpoint (blank = any). **Allowed hostnames** limit which hosts the proxy will call at all — strongly recommended when a token is stored in a dashboard, because anyone who can see the dashboard config can copy the token.{bad_hint}",
+        "description": "Limit what this endpoint can reach and who can use it.{bad_hint}",
         "data": {
-          "restrict_out": "Outbound mode",
-          "restrict_out_cidrs": "Outbound CIDRs (one per line, or comma-separated)",
-          "restrict_in_cidrs": "Inbound CIDRs (one per line, or comma-separated)",
-          "allowed_hosts": "Allowed hostnames (one per line, e.g. sylvan.apple.com or *.example.com; blank = any host)"
+          "restrict_out": "Outbound networks",
+          "allowed_hosts": "Allowed hostnames",
+          "restrict_out_cidrs": "Custom outbound CIDRs",
+          "restrict_in_cidrs": "Inbound IP allow-list"
+        },
+        "data_description": {
+          "restrict_out": "Which networks the proxy may call. **External** = public internet only (blocks your LAN and Home Assistant itself). **Internal** = LAN only. **Custom** = only the CIDRs below.",
+          "restrict_out_cidrs": "Only used with *Custom CIDR list*, e.g. `192.168.1.0/24`. One per line. Cleared when another mode is saved.",
+          "restrict_in_cidrs": "Only clients from these ranges may use the endpoint, e.g. `192.168.1.0/24`. One per line. Empty = anyone who has a token.",
+          "allowed_hosts": "Only these target hosts can be reached, also after redirects. `example.com` matches exactly; `*.example.com` matches its subdomains. Leave empty to allow any host."
         }
       },
       "settings": {
-        "title": "Auth, timeout & streaming",
-        "description": "**Require HA auth** adds Home Assistant login on top of the proxy token — recommended when the endpoint is internet-facing. **Require HA auth for debug page** gates `/api/homie_proxy/debug`; disable only on trusted local networks. **Stream chunk size**: 0 = low-latency (recommended — yields bytes as they arrive). Any value > 0 buffers up to N bytes per write.",
+        "title": "Authentication, timeout & streaming",
+        "description": "Changes apply when you submit.",
         "data": {
-          "requires_auth": "Require Home Assistant authentication on top of the token",
+          "requires_auth": "Require Home Assistant authentication",
           "debug_requires_auth": "Require Home Assistant authentication for the debug page",
-          "timeout": "Request timeout (seconds)",
-          "stream_chunk_size": "Stream chunk size (bytes, 0 = low-latency mode)"
+          "timeout": "Request timeout",
+          "stream_chunk_size": "Stream chunk size"
+        },
+        "data_description": {
+          "requires_auth": "Callers also need a Home Assistant login or a signed URL (`auth/sign_path`), so a leaked token alone is useless. Turn off only for devices that can't log in.",
+          "debug_requires_auth": "`/api/homie_proxy/debug` lists endpoints and masked tokens. Leave on unless the network is fully trusted.",
+          "timeout": "How long to wait for the target to connect or send data (30–3600 seconds). Long videos are not cut off: this applies per read, not to the whole transfer.",
+          "stream_chunk_size": "0 = send bytes as soon as they arrive (best for cameras and live streams). A number = collect up to that many bytes per write."
         }
       },
       "cache": {
         "title": "Disk cache",
-        "description": "Keeps copies of large downloads (for example screensaver videos) on disk so repeat requests don't re-download them. Only `GET` replies with status 200 are stored, never ones marked `no-store`/`private` or that set cookies. Big or streamed files are downloaded once more in the background while the first viewer watches; later requests, including seeks, are served from disk. Clients can skip the cache with `cache=0`.\n\n**Directory**: leave empty for `{default_directory}`. Must be an absolute path the Home Assistant user can write to; it is created if missing. The cache only ever deletes its own files.\n\n**TTL**: how long a copy is used before it is fetched again (86400 = 1 day). **Max size**: least-recently-used copies are deleted beyond this. **Max file size**: bigger replies are passed through but not stored.\n\n{error_detail}",
+        "description": "Keeps copies of downloads on disk so repeat requests (videos, snapshots) aren't downloaded again. Only successful `GET` replies are stored, never ones marked `no-store`/`private` or that set cookies. Callers can skip the cache with `cache=0`.\n\n{status}\n\n{error_detail}",
         "data": {
           "enabled": "Cache responses on disk",
-          "directory": "Cache directory (empty = default)",
-          "ttl": "Keep cached copies for (seconds)",
-          "max_size_mb": "Max cache size (MB)",
-          "max_file_mb": "Max size of one cached file (MB)"
+          "directory": "Cache directory",
+          "ttl": "Keep copies for",
+          "max_size_mb": "Max cache size",
+          "max_file_mb": "Max size of one file",
+          "clear_now": "Delete all cached files when I submit"
+        },
+        "data_description": {
+          "enabled": "Large files (videos) are downloaded once in full in the background while the first viewer watches; later plays and seeks come from disk.",
+          "directory": "Empty = `{default_directory}`. Must be an absolute path Home Assistant can write to; created if missing. Only the cache's own files are ever deleted.",
+          "ttl": "Seconds before a copy is fetched again: 3600 = 1 hour, 86400 = 1 day, 604800 = 1 week.",
+          "max_size_mb": "When the cache grows past this, the least recently used files are deleted.",
+          "max_file_mb": "Bigger replies are passed through but not stored. Can't exceed the max cache size.",
+          "clear_now": "Removes only the cache's own files, then saves the settings above."
         }
       },
       "info": {
@@ -97,14 +137,16 @@
       "invalid_name": "Name must be 2–64 characters",
       "invalid_name_chars": "Name may only contain letters, digits, hyphen, underscore, and dot",
       "already_configured": "An endpoint with this name already exists",
-      "invalid_cidr": "Invalid CIDR entry",
+      "invalid_cidr": "Invalid CIDR (see the highlighted entry above)",
       "custom_requires_cidrs": "Custom mode requires at least one CIDR",
       "tokens_empty": "At least one token is required",
       "unknown": "Unexpected error",
-      "invalid_host": "Invalid hostname entry",
-      "cache_dir_invalid": "Cache directory is not an absolute, writable path",
+      "invalid_host": "Invalid hostname (see the highlighted entry above)",
+      "cache_dir_invalid": "Not an absolute, writable directory (see above)",
       "cache_file_too_big": "Max file size cannot be larger than max cache size",
-      "cache_invalid": "Invalid cache setting"
+      "cache_invalid": "Invalid cache setting",
+      "token_too_short": "Every token needs at least 16 characters (see above)",
+      "cache_clear_failed": "Couldn't delete the cached files (see above)"
     }
   }
 }

@@ -1,4 +1,4 @@
-# HomieProxy
+# HomieProxy - HTTP Proxy Server
 
 A configurable HTTP reverse proxy for Home Assistant. Lets browser-based clients reach devices and APIs that would otherwise be blocked by CORS or network boundaries — with token authentication and per-instance access control.
 

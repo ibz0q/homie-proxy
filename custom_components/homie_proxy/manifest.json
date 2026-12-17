@@ -1,9 +1,13 @@
 {
   "domain": "homie_proxy",
-  "name": "HomieProxy",
-  "codeowners": ["@ibz0q"],
+  "name": "HomieProxy - HTTP Proxy Server",
+  "codeowners": [
+    "@ibz0q"
+  ],
   "config_flow": true,
-  "dependencies": ["http"],
+  "dependencies": [
+    "http"
+  ],
   "documentation": "https://github.com/ibz0q/homie-proxy",
   "integration_type": "hub",
   "iot_class": "local_polling",

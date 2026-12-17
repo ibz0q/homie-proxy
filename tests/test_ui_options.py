@@ -523,6 +523,45 @@ async def test_request_in_flight_survives_reload_and_removal(ha, slow_upstream, 
     assert r.status == 200 and (await r.json())["slow"] is True
 
 
+async def test_stalled_client_is_dropped_and_upstream_closed(ha, aiohttp_server):
+    """A client that stops reading (a paused <video>) mustn't hold the handler
+    and the upstream connection forever: that piles up in long sessions."""
+    import asyncio as _a
+    closed = _a.Event()
+    app = web.Application()
+
+    async def endless(req):
+        resp = web.StreamResponse(headers={"Content-Type": "video/mp4"})
+        await resp.prepare(req)
+        try:
+            while True:
+                await resp.write(b"x" * 65536)
+        except BaseException:
+            closed.set()
+            raise
+    app.router.add_get("/endless.mp4", endless)
+    up = await aiohttp_server(app)
+
+    entry, _ = await ha.add_endpoint(**SETUP)
+    view = ha.data["homie_proxy"]["views"]["/api/homie_proxy/cams"]
+    view.proxy_instance.timeout = 1        # stall limit for this test
+
+    from urllib.parse import urlencode
+    q = urlencode({"token": token_of(entry), "url": str(up.make_url("/endless.mp4"))})
+    reader, writer = await _a.open_connection(ha.client.server.host, ha.client.server.port)
+    writer.write(f"GET /api/homie_proxy/cams?{q} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    await writer.drain()
+    assert b"200" in await reader.readline()
+    await reader.read(65536)               # read a little, then stop reading
+    await _a.wait_for(closed.wait(), 20)   # proxy gave up and closed the upstream connection
+    # The proxy also closed our connection: draining the rest ends in EOF.
+    async def drain():
+        while await reader.read(1 << 20):
+            pass
+    await _a.wait_for(drain(), 20)
+    writer.close()
+
+
 async def test_cache_can_be_turned_off_even_with_a_bad_folder(ha):
     entry, _ = await ha.add_endpoint(**SETUP)
     res = await submit(ha, entry, "cache", {**CACHE, "enabled": False, "directory": "not/absolute"})

@@ -32,7 +32,7 @@ from .cache import (
     CacheConfig, CacheConfigError, DiskCache, cache_key, check_directory_writable,
     parse_cache_config,
 )
-from .const import DOMAIN, PRIVATE_CIDRS
+from .const import DEFAULT_TIMEOUT, DOMAIN, PRIVATE_CIDRS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1011,12 +1011,24 @@ class HomieProxyView(HomeAssistantView):
             resp.content.iter_chunked(chunk_size) if chunk_size > 0
             else resp.content.iter_any()
         )
+        # A client that keeps the connection open but stops reading (a paused or
+        # preloaded <video>) would block write() forever, holding this handler
+        # and the upstream connection. Give up on it after the endpoint's timeout.
+        stall_secs = float(getattr(self._inst, "timeout", 0) or DEFAULT_TIMEOUT)
         total = 0
         try:
             await stream_resp.prepare(request)
             async for chunk in iterator:
                 if chunk:
-                    await stream_resp.write(chunk)
+                    try:
+                        async with asyncio.timeout(stall_secs):
+                            await stream_resp.write(chunk)
+                    except TimeoutError:
+                        _LOGGER.debug("Client stopped reading for %ss after %d bytes from %s; closing",
+                                      stall_secs, total, _redact_url(target_url))
+                        if request.transport is not None:
+                            request.transport.close()
+                        return stream_resp
                     total += len(chunk)
             await stream_resp.write_eof()
         except (ConnectionError, asyncio.CancelledError) as exc:

@@ -3,7 +3,9 @@
 A configurable HTTP reverse proxy for Home Assistant. Lets browser-based clients reach devices and APIs that would otherwise be blocked by CORS or network boundaries — with token authentication and per-instance access control.
 
 **Code is unashamedly mostly Claude written.** 
-But all design and engineering decisions were made and guided by myself, this includes all the params and config experience decisions. Inspired by the PHP web proxy days.
+But all design and engineering decisions were made and guided by myself, this includes all the parameters methods, security design, config experience decisions. Inspired by the PHP web proxy days.
+
+If your Home Assistant is open to the Internet, and not behind a VPN. I advise you do not install this plug-in, given the nature and potential security issues if this is misconfigured.
 
 ```
 /api/homie_proxy/<instance-name>?token=TOKEN&url=TARGET_URL

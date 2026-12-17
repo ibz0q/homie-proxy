@@ -16,6 +16,9 @@
 
 set -euo pipefail
 
+# Output contains ✓/✗; force UTF-8 so Windows consoles (cp1252) don't crash.
+export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+
 cd "$(dirname "$0")"
 
 # ── Colour helpers (skip when not a tty / NO_COLOR set) ────────────────────────
@@ -89,8 +92,9 @@ else
     # First-run always installs deps regardless of FAST.
     FAST=""
   fi
-  # POSIX shells use bin/, Windows would use Scripts/ (this script is bash).
+  # POSIX venvs use bin/, Windows venvs (Git Bash / MSYS) use Scripts/.
   VPY="$VENV_DIR/bin/python"
+  [[ -x "$VPY" ]] || { [[ -x "$VENV_DIR/Scripts/python.exe" ]] && VPY="$VENV_DIR/Scripts/python.exe"; }
   if [[ ! -x "$VPY" ]]; then
     fail "venv broken: missing $VPY — removing and bailing (rerun to recreate)"
     rm -rf "$VENV_DIR"

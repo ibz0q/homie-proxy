@@ -7,10 +7,11 @@
         "data": {
           "name": "Endpoint name",
           "restrict_out": "Outbound network restrictions",
-          "restrict_out_cidrs": "Custom outbound CIDRs (one per line, or comma-separated — only used when 'Custom CIDR list' is selected)",
-          "restrict_in_cidrs": "Inbound IP CIDR allow-list (one per line, or comma-separated — blank = allow any)",
+          "restrict_out_cidrs": "Custom outbound CIDRs (one per line, only used when 'Custom CIDR list' is selected)",
+          "restrict_in_cidrs": "Inbound IP CIDR allow-list (one per line, blank = allow any)",
           "requires_auth": "Require Home Assistant authentication on top of the token",
-          "timeout": "Request timeout (seconds)"
+          "timeout": "Request timeout (seconds)",
+          "allowed_hosts": "Allowed hostnames (one per line, e.g. sylvan.apple.com or *.example.com; blank = any host)"
         }
       }
     },
@@ -20,7 +21,8 @@
       "invalid_cidr": "Invalid CIDR entry",
       "custom_requires_cidrs": "Custom mode requires at least one CIDR",
       "already_configured": "An endpoint with this name already exists",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "invalid_host": "Invalid hostname entry"
     },
     "abort": {
       "already_configured": "An endpoint with this name already exists"
@@ -56,16 +58,17 @@
       },
       "restrictions": {
         "title": "Network restrictions",
-        "description": "Outbound mode controls which target URLs the proxy will call. 'Custom CIDR list' uses the outbound CIDRs below; the other modes ignore *and clear* that field on save, so stale entries don't sit around. Inbound CIDRs limit which client IPs may reach this endpoint (blank = any).{bad_hint}",
+        "description": "Outbound mode controls which target URLs the proxy will call. 'Custom CIDR list' uses the outbound CIDRs below; the other modes ignore *and clear* that field on save, so stale entries don't sit around. Inbound CIDRs limit which client IPs may reach this endpoint (blank = any). **Allowed hostnames** limit which hosts the proxy will call at all — strongly recommended when a token is stored in a dashboard, because anyone who can see the dashboard config can copy the token.{bad_hint}",
         "data": {
           "restrict_out": "Outbound mode",
           "restrict_out_cidrs": "Outbound CIDRs (one per line, or comma-separated)",
-          "restrict_in_cidrs": "Inbound CIDRs (one per line, or comma-separated)"
+          "restrict_in_cidrs": "Inbound CIDRs (one per line, or comma-separated)",
+          "allowed_hosts": "Allowed hostnames (one per line, e.g. sylvan.apple.com or *.example.com; blank = any host)"
         }
       },
       "settings": {
         "title": "Auth, timeout & streaming",
-        "description": "**Require HA auth** adds Home Assistant login on top of the proxy token — recommended when the endpoint is internet-facing. **Require HA auth for debug page** gates `/api/homie_proxy/debug`; disable only on trusted local networks. **Stream chunk size**: 0 = low-latency (recommended for live MJPEG/HLS — yields bytes as they arrive). Any value > 0 buffers up to N bytes per write, trading latency for throughput. For live video, 0 is almost always correct.",
+        "description": "**Require HA auth** adds Home Assistant login on top of the proxy token — recommended when the endpoint is internet-facing. **Require HA auth for debug page** gates `/api/homie_proxy/debug`; disable only on trusted local networks. **Stream chunk size**: 0 = low-latency (recommended — yields bytes as they arrive). Any value > 0 buffers up to N bytes per write.",
         "data": {
           "requires_auth": "Require Home Assistant authentication on top of the token",
           "debug_requires_auth": "Require Home Assistant authentication for the debug page",
@@ -75,7 +78,7 @@
       },
       "info": {
         "title": "Endpoint info (with help + examples)",
-        "description": "**Name:** {name}\n**Endpoint URL:** `{endpoint}`\n**Tokens configured:** {token_count}\n**Outbound mode:** {restrict_out}\n**Outbound CIDRs:** {restrict_out_cidrs}\n**Inbound CIDRs:** {restrict_in_cidrs}\n**Requires HA auth:** {requires_auth}\n**Debug page HA auth:** {debug_requires_auth}\n**Timeout:** {timeout}s\n**Stream chunk size:** {stream_chunk_size}\n\nClick Submit to return to the menu."
+        "description": "## This endpoint\n\n| | |\n|---|---|\n| **Name** | `{name}` |\n| **Path** | `{endpoint}` |\n| **Tokens** | {token_count} configured |\n| **Outbound mode** | `{restrict_out}` |\n| **Outbound CIDRs** | {restrict_out_cidrs} |\n| **Inbound CIDRs** | {restrict_in_cidrs} |\n| **Allowed hosts** | {allowed_hosts} |\n| **Requires HA auth** | {requires_auth} |\n| **Debug page HA auth** | {debug_requires_auth} |\n| **Timeout** | {timeout}s |\n| **Stream chunk size** | {stream_chunk_size} |\n\n> **Tip:** `HA_HOST:8123` in the examples below is a placeholder. Replace it with whatever you type in the browser to reach Home Assistant — e.g. `homeassistant.local:8123`, `192.168.1.10:8123`, or your reverse-proxy hostname like `ha.example.com` (drop the port for 80/443). The proxy serves on the same origin as HA itself.\n\n---\n\n## URL pattern\n\n```\n{url_pattern}\n```\n\n## Parameters\n\n| Parameter | Description |\n|---|---|\n| `token` *(required)* | One of the configured access tokens |\n| `url` *(required)* | Full target URL to proxy (example: `{target_example}`) |\n| `timeout` | Per-request timeout override in seconds |\n| `follow_redirects` | Set `true` to follow 3xx (default: pass back) |\n| `skip_tls_checks` | Comma list: `all` · `self_signed` · `expired_cert` · `hostname_mismatch` · `cert_authority` |\n| `cors_preflight` | `1` short-circuits `OPTIONS` with 204 |\n| `stream` | `1` forces streaming. Large, unknown-length, 206 and media responses are streamed automatically |\n| `request_header[X]` | Inject header *X* into the upstream request |\n| `response_header[X]` | Attach header *X* to the response |\n\n> Brackets must be percent-encoded in URLs: `[` → `%5B`, `]` → `%5D`. `URLSearchParams` handles this for you.\n\n---\n\n## Examples (using **this** endpoint's first token)\n\n**Basic GET (cURL):**\n```\n{curl_sample}\n```\n\n**POST with JSON body:**\n```\n{post_sample}\n```\n\n**Inject upstream auth + add CORS to response:**\n```\n{auth_sample}\n```\n\n**CORS preflight short-circuit (OPTIONS → 204):**\n```\n{preflight_sample}\n```\n\n**Skip TLS checks (self-signed cameras):**\n```\n{tls_sample}\n```\n\n**JavaScript (fetch):**\n```javascript\n{js_sample}\n```\n\n---\n\n## Error codes\n\n| Code | Meaning |\n|---|---|\n| `400` | `url` missing or malformed |\n| `401` | Token missing or wrong |\n| `403` | Client IP or target URL blocked by access control |\n| `502` | Upstream unreachable (DNS / connection refused) |\n| `504` | Upstream did not reply within the timeout |\n| `508` | Redirect loop or hop limit exceeded |\n\n---\n\n## Debug endpoint\n\nVisit `{debug_endpoint}` in a browser — replace `HA_HOST:8123` with your actual HA host (see Tip above).\n\nThe debug page lists all active proxy instances (with masked tokens). It is gated by **Home Assistant's own authentication** — not the proxy-instance token above. Access it with either:\n\n- An active HA browser session (you are logged in to the frontend), or\n- An **HA long-lived access token** sent as `Authorization: Bearer YOUR_HA_LLAT` — create one at *Profile → Security → Long-Lived Access Tokens*\n\nNote: HA long-lived access tokens are entirely separate from the per-proxy `token=` parameter. When HA-auth is disabled for the debug view, the page is open to anyone who can reach HA.\n\n---\n\n## Links\n\n- **Repository / issues:** {issues_link}\n- **HACS:** {hacs_link}\n- **HA long-lived access tokens:** {ha_auth_link}\n- **CORS basics (MDN):** {cors_link}\n\nClick Submit to return to the menu."
       }
     },
     "error": {
@@ -85,7 +88,8 @@
       "invalid_cidr": "Invalid CIDR entry",
       "custom_requires_cidrs": "Custom mode requires at least one CIDR",
       "tokens_empty": "At least one token is required",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "invalid_host": "Invalid hostname entry"
     }
   }
 }

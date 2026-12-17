@@ -40,9 +40,16 @@ def load_standalone():
     ``import homie_proxy`` in integration tests so the standalone module is
     never confused with the HA package.
     """
+    # Cached: every caller must see the SAME module object, otherwise each
+    # gets its own copy of the module-level session pool / DNS cache and the
+    # per-test cleanup below can't reach them.
+    cached = sys.modules.get("homie_proxy_standalone")
+    if cached is not None:
+        return cached
     _mod_path = os.path.join(_STANDALONE, "homie_proxy.py")
     spec = importlib.util.spec_from_file_location("homie_proxy_standalone", _mod_path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["homie_proxy_standalone"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -83,7 +90,7 @@ def make_upstream_app() -> web.Application:
         return web.Response(text="ok")
 
     async def redirect(req: web.Request) -> web.Response:
-        return web.HTTPFound(location="/echo")
+        raise web.HTTPFound(location="/echo")
 
     app.router.add_route("*", "/echo", echo)
     app.router.add_route("*", r"/echo/{tail:.*}", echo)
@@ -121,3 +128,21 @@ def _clear_dns_caches():
     except Exception:
         pass
     yield
+
+
+# ─── Session-pool hygiene ─────────────────────────────────────────────────────
+#
+# Both modules keep a process-wide aiohttp ClientSession pool. pytest-asyncio
+# gives every test its own event loop, so a pool created in one test is bound
+# to a loop that is closed by the next ("Event loop is closed"). Close both
+# pools at the end of every test, inside that test's loop.
+
+@pytest_asyncio.fixture(autouse=True)
+async def _close_session_pools():
+    yield
+    try:
+        from homie_proxy.proxy import close_shared_session as _close_ha
+        await _close_ha()
+    except ImportError:
+        pass
+    await load_standalone().close_shared_session()

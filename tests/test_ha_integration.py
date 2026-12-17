@@ -268,15 +268,16 @@ class TestHAProxyViewOverHTTP:
         )
         assert resp.status == 403, "external mode let through RFC 1918 — SSRF."
 
-    async def test_proxy_inbound_ip_filter_via_xff(self, aiohttp_client):
-        """`X-Forwarded-For` is honoured by `_client_ip()`. Spoof it to a
-        non-allowlisted address and confirm 403."""
+    async def test_proxy_inbound_ip_filter_ignores_xff(self, aiohttp_client):
+        """`_client_ip()` uses the socket peer (HA itself rewrites it for
+        trusted proxies). A client-supplied X-Forwarded-For claiming an
+        allow-listed address must NOT get through."""
         inst = make_proxy_instance(restrict_in_cidrs=["10.0.0.0/8"])
         client = await aiohttp_client(make_app(inst))
         resp = await client.get(
             "/api/homie_proxy/ha-test",
             params={"token": "good-token", "url": "http://example.com/"},
-            headers={"X-Forwarded-For": "8.8.8.8"},   # outside 10/8
+            headers={"X-Forwarded-For": "10.1.2.3"},   # spoofed, inside 10/8
         )
         assert resp.status == 403
 

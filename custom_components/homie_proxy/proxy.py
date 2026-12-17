@@ -31,8 +31,38 @@ _PRIVATE_NETWORKS: List[ipaddress._BaseNetwork] = [
     ipaddress.ip_network(c) for c in PRIVATE_CIDRS
 ]
 
-# Hop-by-hop headers that must not be forwarded.
-_HOP_BY_HOP_RESPONSE = frozenset({"connection", "transfer-encoding", "content-encoding"})
+# Hop-by-hop headers (RFC 7230 §6.1) that must not be forwarded in either
+# direction. Content-Encoding / Content-Length are NOT in this set: upstream
+# sessions run with auto_decompress=False so the body bytes we relay are the
+# exact bytes the upstream sent, and those two headers stay truthful.
+_HOP_BY_HOP_RESPONSE = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade",
+})
+
+# Inbound request headers that are never relayed upstream. Authorization /
+# Cookie / X-HA-Access carry the caller's *Home Assistant* credentials — the
+# upstream must never see them. X-Forwarded-* / Forwarded / X-Real-IP would
+# leak the client's internal addressing. Host and Content-Length are rebuilt
+# by aiohttp for the upstream request. Callers who really need to send an
+# Authorization or Cookie upstream can still do so via request_header[NAME].
+_STRIP_REQUEST_HEADERS = frozenset({
+    "host", "content-length", "authorization", "cookie", "x-ha-access",
+    "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+    "x-forwarded-port", "x-forwarded-server", "forwarded", "x-real-ip",
+    "proxy-connection",
+}) | _HOP_BY_HOP_RESPONSE
+
+# Responses larger than this (or of unknown length, or media/event streams,
+# or partial-content 206 replies) are streamed to the client chunk by chunk
+# instead of being read into memory first. Keeps HA's RAM flat when someone
+# proxies a 500 MB video.
+AUTO_STREAM_THRESHOLD = 1024 * 1024
+_STREAM_CONTENT_TYPES = (
+    "video/", "audio/", "multipart/x-mixed-replace", "text/event-stream",
+    "application/vnd.apple.mpegurl", "application/x-mpegurl",
+    "application/octet-stream",
+)
 _HOP_BY_HOP_WS = frozenset({
     "connection", "upgrade", "sec-websocket-key", "sec-websocket-version",
     "sec-websocket-protocol", "sec-websocket-extensions", "host",
@@ -119,6 +149,110 @@ def _dns_cache_clear() -> None:
     _DNS_CACHE.clear()
 
 
+def _normalise_host_pattern(pattern: str) -> str:
+    return pattern.strip().lower().rstrip(".")
+
+
+def host_matches(hostname: str, patterns: List[str]) -> bool:
+    """True if *hostname* matches one of *patterns*.
+
+    A pattern is either an exact hostname (``sylvan.apple.com``) or a
+    wildcard for any subdomain (``*.apple.com`` matches ``a.apple.com`` and
+    ``b.c.apple.com`` but not ``apple.com`` itself). Matching is
+    case-insensitive and ignores a trailing dot.
+    """
+    host = _normalise_host_pattern(hostname or "")
+    if not host:
+        return False
+    for raw in patterns:
+        pat = _normalise_host_pattern(raw)
+        if not pat:
+            continue
+        if pat.startswith("*."):
+            if host.endswith(pat[1:]) and len(host) > len(pat) - 1:
+                return True
+        elif host == pat:
+            return True
+    return False
+
+
+def build_upstream_headers(
+    inbound: Any, qp: Dict[str, List[str]],
+) -> Dict[str, str]:
+    """Build the header set sent upstream from the inbound request headers.
+
+    * Drops hop-by-hop headers and the caller's HA credentials (see
+      ``_STRIP_REQUEST_HEADERS``).
+    * Applies ``request_header[NAME]`` overrides last, so a caller can still
+      set any header explicitly — including Host and Authorization.
+    * Leaves Host unset unless overridden, so aiohttp builds the correct
+      value from the target URL (including a non-default port).
+    * Asks for ``identity`` encoding when the client sent no
+      Accept-Encoding: the proxy relays raw bytes, so it must not let aiohttp
+      add its own ``gzip, deflate`` default on the client's behalf.
+    """
+    headers: Dict[str, str] = {}
+    for k, v in inbound.items():
+        if k.lower() not in _STRIP_REQUEST_HEADERS:
+            headers[k] = v
+    if not any(k.lower() == "accept-encoding" for k in headers):
+        headers["Accept-Encoding"] = "identity"
+    for key, values in qp.items():
+        if key.startswith("request_header[") and key.endswith("]"):
+            name = key[15:-1]
+            for existing in [k for k in headers if k.lower() == name.lower()]:
+                del headers[existing]
+            headers[name] = values[0]
+    if not any(k.lower() == "user-agent" for k in headers):
+        headers["User-Agent"] = ""
+    return headers
+
+
+def filter_response_headers(
+    upstream_headers: Any, qp: Dict[str, List[str]], *, buffered: bool,
+) -> Dict[str, str]:
+    """Copy upstream response headers minus hop-by-hop ones, then apply
+    ``response_header[NAME]`` overrides. For buffered responses
+    Content-Length is dropped so aiohttp computes it from the body."""
+    out: Dict[str, str] = {}
+    for k, v in upstream_headers.items():
+        lk = k.lower()
+        if lk in _HOP_BY_HOP_RESPONSE:
+            continue
+        if buffered and lk == "content-length":
+            continue
+        out[k] = v
+    for key, values in qp.items():
+        if key.startswith("response_header[") and key.endswith("]"):
+            out[key[16:-1]] = values[0]
+    return out
+
+
+def should_auto_stream(resp: Any, method: str) -> bool:
+    """Decide whether to stream an upstream response instead of buffering.
+
+    Streams when the body is large or of unknown length, when it is a
+    partial (206) reply, or when its type is media / a live stream. Small
+    JSON / HTML / XML replies are still buffered (allowing the one-shot
+    stale-keep-alive retry to stay simple)."""
+    if method == "HEAD":
+        return False
+    if resp.status == 206:
+        return True
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if any(ctype.startswith(t) for t in _STREAM_CONTENT_TYPES):
+        return True
+    length = resp.headers.get("Content-Length")
+    if length is None:
+        # No length and not chunked → body is delimited by connection close
+        # (or empty). Chunked bodies of unknown size: stream them.
+        return "chunked" in (resp.headers.get("Transfer-Encoding") or "").lower()
+    try:
+        return int(length) > AUTO_STREAM_THRESHOLD
+    except ValueError:
+        return True
+
+
 def _disable_nagle(request: Request) -> None:
     """Set TCP_NODELAY on the inbound (client-facing) socket.
 
@@ -191,7 +325,10 @@ async def get_shared_session() -> aiohttp.ClientSession:
                 # caches expire on the same schedule.
                 use_dns_cache=True,
                 ttl_dns_cache=int(DNS_CACHE_TTL),
-            )
+            ),
+            # Relay bytes exactly as received so Content-Encoding and
+            # Content-Length stay consistent with the body we forward.
+            auto_decompress=False,
         )
     return _shared_session
 
@@ -204,7 +341,8 @@ async def _get_ssl_session(key: str, ctx: ssl.SSLContext) -> aiohttp.ClientSessi
                 ssl=ctx,
                 use_dns_cache=True,
                 ttl_dns_cache=int(DNS_CACHE_TTL),
-            )
+            ),
+            auto_decompress=False,
         )
     return _ssl_sessions[key]
 
@@ -239,7 +377,13 @@ def _build_ssl_context(skip_checks: List[str]) -> Optional[ssl.SSLContext]:
 
     ctx = ssl.create_default_context()
     modified = False
-    if any(c in checks for c in ("hostname_mismatch", "expired_cert", "self_signed")):
+    # Python's ssl module cannot skip *only* the expiry or *only* the CA
+    # check: any of those means "don't verify the chain" (CERT_NONE). And
+    # CERT_NONE is only allowed once check_hostname is off — setting it
+    # first raises ValueError (which used to turn `cert_authority` into a
+    # 500 Internal Server Error). `hostname_mismatch` alone keeps full chain
+    # verification and only skips the name check.
+    if any(c in checks for c in ("hostname_mismatch", "expired_cert", "self_signed", "cert_authority")):
         ctx.check_hostname = False
         modified = True
     if any(c in checks for c in ("expired_cert", "self_signed", "cert_authority")):
@@ -292,8 +436,14 @@ class ProxyInstance:
         timeout: int = 300,
         stream_chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
         restrict_in: Optional[str] = None,      # legacy single-CIDR shim
+        allowed_hosts: Optional[List[str]] = None,
     ) -> None:
         self.name = name
+        # Optional hostname allow-list (exact or ``*.domain``). Empty = no
+        # hostname restriction. Applied on top of restrict_out, and to every
+        # redirect hop, so a token that leaks from a dashboard config can
+        # only reach the hosts listed here.
+        self.allowed_hosts = [h for h in (allowed_hosts or []) if h and h.strip()]
         # `tokens` kept as list (constant-time compare); `_token_bytes` are the
         # bytes used by hmac.compare_digest. Stored separately so we don't
         # encode on every request.
@@ -393,6 +543,10 @@ class ProxyInstance:
             if not hostname:
                 return False
 
+            if self.allowed_hosts and not host_matches(hostname, self.allowed_hosts):
+                _LOGGER.debug("Rejecting %s — not in allowed_hosts", hostname)
+                return False
+
             try:
                 target_ip = ipaddress.ip_address(hostname)  # already an IP literal
                 return self._check_ip(target_ip)
@@ -489,10 +643,15 @@ class HomieProxyView(HomeAssistantView):
 
     @staticmethod
     def _client_ip(request: Request) -> str:
-        xff = request.headers.get("X-Forwarded-For")
-        if xff:
-            return xff.split(",")[0].strip()
-        return request.headers.get("X-Real-IP") or request.remote or "127.0.0.1"
+        """The caller's IP for inbound CIDR checks.
+
+        Uses ``request.remote`` only. Home Assistant's http integration
+        already rewrites ``remote`` from X-Forwarded-For when (and only when)
+        the request came through one of the ``trusted_proxies`` configured in
+        HA. Reading X-Forwarded-For here directly would let any client spoof
+        its address and walk straight past the inbound allow-list.
+        """
+        return request.remote or ""
 
     def _error(
         self,
@@ -618,28 +777,7 @@ class HomieProxyView(HomeAssistantView):
             _LOGGER.debug("%s %s → %s", method, inst_name, _redact_url(target_url))
 
             # ── Build upstream headers ────────────────────────────────────────
-            headers = dict(request.headers)
-            host = parsed_target.hostname
-
-            host_override: Optional[str] = None
-            for key, values in qp.items():
-                if key.startswith("request_header[") and key.endswith("]"):
-                    hname = key[15:-1]
-                    if hname.lower() == "host":
-                        host_override = values[0]
-                    else:
-                        headers[hname] = values[0]
-
-            if host_override:
-                headers["Host"] = host_override
-            elif host:
-                try:
-                    ipaddress.ip_address(host)
-                    headers.pop("Host", None)   # bare IP — no Host header
-                except ValueError:
-                    headers["Host"] = host
-
-            headers.setdefault("User-Agent", "")
+            headers = build_upstream_headers(request.headers, qp)
 
             # ── WebSocket upgrade ─────────────────────────────────────────────
             if self._is_ws_upgrade(request):
@@ -663,10 +801,12 @@ class HomieProxyView(HomeAssistantView):
             timeout_raw = (qp.get("timeout") or [""])[0]
             timeout_secs = int(timeout_raw) if timeout_raw.isdigit() else self.proxy_instance.timeout
             is_streaming = (qp.get("stream") or [""])[0] == "1"
-            timeout = (
-                aiohttp.ClientTimeout(total=None, sock_read=timeout_secs)
-                if is_streaming
-                else aiohttp.ClientTimeout(total=timeout_secs)
+            # No total cap: a large response may be auto-streamed (see
+            # should_auto_stream) and a 2-hour video must not be cut off at
+            # the 5-minute mark. The timeout bounds connecting and every
+            # individual read instead, so a stalled upstream still fails.
+            timeout = aiohttp.ClientTimeout(
+                total=None, sock_connect=timeout_secs, sock_read=timeout_secs,
             )
 
             # ── Redirect handling ────────────────────────────────────────────
@@ -677,11 +817,15 @@ class HomieProxyView(HomeAssistantView):
             #
             # See _follow_with_revalidation. Streaming + redirect-following
             # is rare; we don't combine them (caller can pre-resolve).
-            need_manual_redirects = (
-                follow
-                and not is_streaming
-                and self.proxy_instance.restrict_out != "any"
+            restricted = (
+                self.proxy_instance.restrict_out != "any"
+                or bool(self.proxy_instance.allowed_hosts)
             )
+            need_manual_redirects = follow and not is_streaming and restricted
+            if follow and is_streaming and restricted:
+                # The manual follower buffers; for a restricted instance we
+                # would rather hand the 3xx back than follow it unchecked.
+                follow = False
 
             # ── Outbound request (retry once on stale keep-alive) ─────────────
             req_kwargs: Dict[str, Any] = {
@@ -704,48 +848,15 @@ class HomieProxyView(HomeAssistantView):
             for attempt in range(attempts):
                 try:
                     async with session.request(**req_kwargs) as resp:
-                        resp_headers: Dict[str, str] = {
-                            k: v for k, v in resp.headers.items()
-                            if k.lower() not in _HOP_BY_HOP_RESPONSE
-                        }
-                        for key, values in qp.items():
-                            if key.startswith("response_header[") and key.endswith("]"):
-                                resp_headers[key[16:-1]] = values[0]
+                        stream_this = is_streaming or should_auto_stream(resp, method)
+                        resp_headers = filter_response_headers(
+                            resp.headers, qp, buffered=not stream_this,
+                        )
 
-                        if is_streaming:
-                            # Disable Nagle on the inbound socket — without
-                            # this, small frame writes can sit in the kernel
-                            # send-buffer for ~40 ms (Nagle + delayed ACK).
-                            _disable_nagle(request)
-
-                            stream_resp = web.StreamResponse(
-                                status=resp.status, headers=resp_headers
+                        if stream_this:
+                            return await self._relay_stream(
+                                request, resp, resp_headers, qp, target_url,
                             )
-                            await stream_resp.prepare(request)
-
-                            chunk_size = self._resolve_stream_chunk_size(qp)
-                            if chunk_size > 0:
-                                # Bucketed mode — yields when N bytes accrue.
-                                # Higher throughput, more latency.
-                                iterator = resp.content.iter_chunked(chunk_size)
-                            else:
-                                # Low-latency mode — yields whatever the
-                                # socket has right now. Right default for
-                                # live MJPEG / HLS / any streaming media.
-                                iterator = resp.content.iter_any()
-
-                            total = 0
-                            async for chunk in iterator:
-                                if chunk:
-                                    await stream_resp.write(chunk)
-                                    total += len(chunk)
-                            await stream_resp.write_eof()
-                            _LOGGER.debug(
-                                "Streamed %d bytes from %s (chunk_size=%s)",
-                                total, _redact_url(target_url),
-                                "auto" if chunk_size <= 0 else chunk_size,
-                            )
-                            return stream_resp
 
                         data = await resp.read()
                         _LOGGER.debug("Response HTTP %d, %d bytes", resp.status, len(data))
@@ -759,13 +870,67 @@ class HomieProxyView(HomeAssistantView):
 
             raise last_err or RuntimeError("request loop exited without a response")
 
-        except aiohttp.ClientError as exc:
-            return self._error(502, f"Bad Gateway: {exc}", qp)
+        # TimeoutError first: aiohttp's ServerTimeoutError subclasses both.
         except asyncio.TimeoutError:
             return self._error(504, "Gateway Timeout", qp)
+        except aiohttp.ClientError as exc:
+            return self._error(502, f"Bad Gateway: {exc}", qp)
+        except ConnectionError:
+            # The *client* hung up (video seek, closed tab) before we could
+            # answer - aiohttp raises ConnectionError("Connection lost").
+            # Nothing to send; not worth an ERROR line in the HA log.
+            _LOGGER.debug("Client disconnected before the response was sent")
+            return web.Response(status=499)
         except Exception as exc:
             _LOGGER.error("Proxy error: %s", exc)
             return self._error(500, "Internal server error", qp)
+
+    async def _relay_stream(
+        self,
+        request: Request,
+        resp: aiohttp.ClientResponse,
+        resp_headers: Dict[str, str],
+        qp: Dict[str, List[str]],
+        target_url: str,
+    ) -> web.StreamResponse:
+        """Pipe *resp* to the client without buffering it.
+
+        Once ``prepare()`` has sent the status line no other response can be
+        returned, so errors after that point end the stream instead of
+        propagating. A client that goes away mid-body (a video player
+        seeking, a closed tab) is routine and only logged at debug level.
+        """
+        # Disable Nagle on the inbound socket — without this, small frame
+        # writes can sit in the kernel send-buffer for ~40 ms.
+        _disable_nagle(request)
+        stream_resp = web.StreamResponse(status=resp.status, headers=resp_headers)
+
+        chunk_size = self._resolve_stream_chunk_size(qp)
+        # 0 → iter_any(): low latency, right default for MJPEG / HLS / video.
+        # N → iter_chunked(N): fewer wakeups, more latency.
+        iterator = (
+            resp.content.iter_chunked(chunk_size) if chunk_size > 0
+            else resp.content.iter_any()
+        )
+        total = 0
+        try:
+            await stream_resp.prepare(request)
+            async for chunk in iterator:
+                if chunk:
+                    await stream_resp.write(chunk)
+                    total += len(chunk)
+            await stream_resp.write_eof()
+        except (ConnectionError, asyncio.CancelledError) as exc:
+            _LOGGER.debug("Client went away after %d bytes from %s (%s)",
+                          total, _redact_url(target_url), type(exc).__name__)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            _LOGGER.warning("Upstream stream from %s ended early after %d bytes: %s",
+                            _redact_url(target_url), total, exc)
+        _LOGGER.debug("Streamed %d bytes from %s (chunk_size=%s)", total,
+                      _redact_url(target_url), "auto" if chunk_size <= 0 else chunk_size)
+        return stream_resp
 
     # ── Manual redirect follower with policy re-validation ───────────────────
 
@@ -800,13 +965,7 @@ class HomieProxyView(HomeAssistantView):
             seen.add(current_url)
 
             async with session.request(**kwargs) as resp:
-                resp_headers: Dict[str, str] = {
-                    k: v for k, v in resp.headers.items()
-                    if k.lower() not in _HOP_BY_HOP_RESPONSE
-                }
-                for key, values in qp.items():
-                    if key.startswith("response_header[") and key.endswith("]"):
-                        resp_headers[key[16:-1]] = values[0]
+                resp_headers = filter_response_headers(resp.headers, qp, buffered=True)
 
                 # Not a redirect, or no Location header → return as-is.
                 if not (300 <= resp.status < 400):
@@ -874,9 +1033,7 @@ class HomieProxyView(HomeAssistantView):
             return self._error(400, "Invalid URL scheme for WebSocket", qp)
 
         ws_headers = {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP_WS}
-        for key, values in qp.items():
-            if key.startswith("request_header[") and key.endswith("]"):
-                ws_headers[key[15:-1]] = values[0]
+        ws_headers.pop("Accept-Encoding", None)
 
         skip_tls = _parse_skip_tls(qp)
         session = await self._pick_session(skip_tls)
@@ -975,6 +1132,7 @@ class HomieProxyDebugView(HomeAssistantView):
                         # Coerce in case stale entries stored ip_network objects.
                         "restrict_out_cidrs": [str(c) for c in (svc.restrict_out_cidrs or [])],
                         "restrict_in_cidrs": [str(c) for c in (svc.restrict_in_cidrs or [])],
+                        "allowed_hosts": list(getattr(svc, "allowed_hosts", []) or []),
                         "timeout": int(svc.timeout) if svc.timeout is not None else None,
                         "stream_chunk_size": int(getattr(svc, "stream_chunk_size", 0)),
                         "requires_auth": bool(svc.requires_auth),
@@ -1042,8 +1200,10 @@ class HomieProxyService:
         debug_requires_auth: bool = True,
         stream_chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
         restrict_in: Optional[str] = None,  # legacy shim
+        allowed_hosts: Optional[List[str]] = None,
     ) -> None:
         self.hass = hass
+        self.allowed_hosts = list(allowed_hosts or [])
         self.name = name
         self.tokens = tokens
         self.restrict_out = restrict_out
@@ -1068,6 +1228,7 @@ class HomieProxyService:
             restrict_in_cidrs=self.restrict_in_cidrs,
             timeout=self.timeout,
             stream_chunk_size=self.stream_chunk_size,
+            allowed_hosts=self.allowed_hosts,
         )
 
         # Register the debug view once per HA run, tracked via hass.data so it
@@ -1124,6 +1285,7 @@ class HomieProxyService:
         debug_requires_auth: bool = True,
         stream_chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
         restrict_in: Optional[str] = None,  # legacy shim
+        allowed_hosts: Optional[List[str]] = None,
     ) -> None:
         """Update proxy policy in-place — no HTTP re-registration needed.
 
@@ -1141,6 +1303,7 @@ class HomieProxyService:
         self.requires_auth = requires_auth
         self.debug_requires_auth = debug_requires_auth
         self.stream_chunk_size = max(0, int(stream_chunk_size))
+        self.allowed_hosts = list(allowed_hosts or [])
 
         if self.proxy_instance is not None:
             self.proxy_instance.tokens = list(tokens)
@@ -1152,6 +1315,7 @@ class HomieProxyService:
             self.proxy_instance.restrict_in_cidrs = ProxyInstance._parse_cidrs(in_list)
             self.proxy_instance.timeout = timeout
             self.proxy_instance.stream_chunk_size = self.stream_chunk_size
+            self.proxy_instance.allowed_hosts = list(self.allowed_hosts)
 
         # Propagate HA-auth flag to the live view immediately so the middleware
         # picks it up on the next request without a full entry reload.

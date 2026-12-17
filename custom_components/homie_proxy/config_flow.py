@@ -11,6 +11,7 @@ Storage shape (canonical):
         "restrict_out": str,            # "any" | "external" | "internal" | "custom"
         "restrict_out_cidrs": list[str],# only meaningful when restrict_out == "custom"
         "restrict_in_cidrs": list[str], # always a list, may be empty
+        "allowed_hosts": list[str],     # hostname allow-list, may be empty
         "requires_auth": bool,
         "timeout": int,                 # seconds, 30..3600
     }
@@ -140,6 +141,26 @@ def _parse_token_list(text: str) -> List[str]:
     return [r for r in raw if r]
 
 
+_HOST_PATTERN_RE = re.compile(
+    r"^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
+)
+
+
+def _parse_host_list(text: str) -> List[str]:
+    """Parse newline / comma separated hostnames (``example.com`` or
+    ``*.example.com``). Raises ``vol.Invalid(entry)`` on a malformed one."""
+    if not text:
+        return []
+    out: List[str] = []
+    for item in (p.strip().lower() for p in text.replace(",", "\n").splitlines()):
+        if not item:
+            continue
+        if not _HOST_PATTERN_RE.match(item):
+            raise vol.Invalid(item)
+        out.append(item.rstrip("."))
+    return out
+
+
 def _format_list(items: List[str]) -> str:
     """Format a list back into newline-joined text for re-editing."""
     return "\n".join(items or [])
@@ -185,6 +206,7 @@ def _load_entry_data(entry_data: Dict[str, Any]) -> Dict[str, Any]:
         "restrict_out": mode,
         "restrict_out_cidrs": list(out_cidrs or []),
         "restrict_in_cidrs": list(in_cidrs or []),
+        "allowed_hosts": list(entry_data.get("allowed_hosts") or []),
         "requires_auth": bool(entry_data.get("requires_auth", True)),
         "debug_requires_auth": bool(entry_data.get("debug_requires_auth", True)),
         "timeout": int(entry_data.get("timeout", DEFAULT_TIMEOUT)),
@@ -245,6 +267,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if mode == "custom" and not out_cidrs:
                 errors["restrict_out_cidrs"] = "custom_requires_cidrs"
 
+            allowed_hosts: List[str] = []
+            try:
+                allowed_hosts = _parse_host_list(user_input.get("allowed_hosts", "") or "")
+            except vol.Invalid as e:
+                errors["allowed_hosts"] = "invalid_host"
+                _LOGGER.warning("Allowed host parse failed: %s", e)
+
             if not errors:
                 data = {
                     "name": name,
@@ -252,6 +281,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     "restrict_out": mode,
                     "restrict_out_cidrs": out_cidrs,
                     "restrict_in_cidrs": in_cidrs,
+                    "allowed_hosts": allowed_hosts,
                     "requires_auth": user_input.get("requires_auth", True),
                     "timeout": int(user_input.get("timeout", DEFAULT_TIMEOUT)),
                 }
@@ -271,6 +301,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional(
                 "restrict_in_cidrs",
                 description={"suggested_value": in_pref},
+            ): CIDR_LIST_SELECTOR,
+            vol.Optional(
+                "allowed_hosts",
+                description={"suggested_value": user_input.get("allowed_hosts") if user_input else ""},
             ): CIDR_LIST_SELECTOR,
             vol.Required("requires_auth", default=user_input.get("requires_auth", True) if user_input else True): selector.BooleanSelector(),
             vol.Required("timeout", default=user_input.get("timeout", DEFAULT_TIMEOUT) if user_input else DEFAULT_TIMEOUT): TIMEOUT_SELECTOR,
@@ -424,11 +458,20 @@ class OptionsFlow(config_entries.OptionsFlow):
         # Track the specific bad CIDRs so the user sees which line(s) to fix.
         bad_out_cidr: Optional[str] = None
         bad_in_cidr: Optional[str] = None
+        bad_host: Optional[str] = None
 
         if user_input is not None:
             mode = user_input.get("restrict_out", "any")
             out_text = user_input.get("restrict_out_cidrs", "") or ""
             in_text = user_input.get("restrict_in_cidrs", "") or ""
+            hosts_text = user_input.get("allowed_hosts", "") or ""
+
+            try:
+                hosts_parsed = _parse_host_list(hosts_text)
+            except vol.Invalid as e:
+                errors["allowed_hosts"] = "invalid_host"
+                bad_host = str(e)
+                hosts_parsed = []
 
             try:
                 out_cidrs_parsed = _parse_cidr_list(out_text)
@@ -464,6 +507,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                     "restrict_out": mode,
                     "restrict_out_cidrs": out_cidrs_to_save,
                     "restrict_in_cidrs": in_cidrs_parsed,
+                    "allowed_hosts": hosts_parsed,
                 })
                 self.hass.config_entries.async_update_entry(
                     self.config_entry, data=merged,
@@ -477,10 +521,12 @@ class OptionsFlow(config_entries.OptionsFlow):
             mode_default = user_input.get("restrict_out", data["restrict_out"])
             out_default = user_input.get("restrict_out_cidrs", _format_list(data["restrict_out_cidrs"]))
             in_default = user_input.get("restrict_in_cidrs", _format_list(data["restrict_in_cidrs"]))
+            hosts_default = user_input.get("allowed_hosts", _format_list(data["allowed_hosts"]))
         else:
             mode_default = data["restrict_out"]
             out_default = _format_list(data["restrict_out_cidrs"])
             in_default = _format_list(data["restrict_in_cidrs"])
+            hosts_default = _format_list(data["allowed_hosts"])
 
         # CIDR fields use `suggested_value`, NOT `default=`. The `default=`
         # form makes voluptuous re-inject the previously-saved value when
@@ -501,6 +547,10 @@ class OptionsFlow(config_entries.OptionsFlow):
                 "restrict_in_cidrs",
                 description={"suggested_value": in_default},
             ): CIDR_LIST_SELECTOR,
+            vol.Optional(
+                "allowed_hosts",
+                description={"suggested_value": hosts_default},
+            ): CIDR_LIST_SELECTOR,
         })
 
         # HA error keys can't carry parameters; surface the specific bad
@@ -511,6 +561,8 @@ class OptionsFlow(config_entries.OptionsFlow):
             bad_lines.append(f"⚠ Bad outbound CIDR: `{bad_out_cidr}`")
         if bad_in_cidr:
             bad_lines.append(f"⚠ Bad inbound CIDR: `{bad_in_cidr}`")
+        if bad_host:
+            bad_lines.append(f"⚠ Bad hostname: `{bad_host}`")
         bad_hint = ("\n\n" + "\n\n".join(bad_lines)) if bad_lines else ""
 
         return self.async_show_form(
@@ -628,6 +680,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                 "restrict_out": data["restrict_out"],
                 "restrict_out_cidrs": _format_list(data["restrict_out_cidrs"]) or "(none)",
                 "restrict_in_cidrs": _format_list(data["restrict_in_cidrs"]) or "(none)",
+                "allowed_hosts": ", ".join(data["allowed_hosts"]) or "(any)",
                 "requires_auth": "yes" if data["requires_auth"] else "no",
                 "debug_requires_auth": "yes" if data["debug_requires_auth"] else "**no (open)**",
                 "timeout": str(data["timeout"]),

@@ -13,7 +13,7 @@ with open("requirements.txt", "r", encoding="utf-8") as fh:
 
 setup(
     name="homie-proxy",
-    version="1.0.0",
+    version="1.1.0",
     author="Homie Proxy Team",
     description="A lightweight, configurable HTTP proxy server with authentication and TLS bypass capabilities",
     long_description=long_description,

@@ -47,7 +47,7 @@ def make_srv(**instance_overrides) -> HomieProxyServer:
 async def redirect_upstream(aiohttp_server):
     """Upstream that responds 302 to whatever URL the test passes via ?to=."""
     async def redirect(req):
-        return web.HTTPFound(location=req.query.get("to", "/echo"))
+        raise web.HTTPFound(location=req.query.get("to", "/echo"))
     async def echo(req):
         return web.Response(text="ok")
     app = web.Application()

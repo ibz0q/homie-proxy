@@ -18,6 +18,7 @@ A configurable HTTP reverse proxy for Home Assistant. Lets browser-based clients
 | `follow_redirects` | | Set to `true` to follow 3xx redirects (default: pass them back) |
 | `skip_tls_checks` | | Comma-separated TLS checks to skip |
 | `cors_preflight` | | Set to `1` to short-circuit an OPTIONS preflight with a 204 |
+| `stream` | | Set to `1` to force streaming. Large (> 1 MB), unknown-length, `206` and media responses are streamed automatically |
 | `request_header[NAME]` | | Inject a header into the upstream request |
 | `response_header[NAME]` | | Attach a header to the response returned to the caller |
 
@@ -119,7 +120,7 @@ curl "http://localhost:8123/api/homie_proxy/my-route?token=abc-123\
 
 ### Streaming and large files
 
-No special parameter needed — the proxy streams chunks, never buffers the full response.
+No special parameter needed. Responses over 1 MB, of unknown length, partial (`206`) or with a media/stream content type are streamed chunk by chunk; only small replies are buffered. `Range` requests pass through, so video players can seek. Timeouts apply to connecting and to each read, not to the whole transfer, so a long video isn't cut off.
 
 ```bash
 # Download a large file
@@ -194,6 +195,7 @@ Each entry added through the integration UI creates one proxy instance — one U
 | **Outbound access** | `any` / `external` / `internal` / `custom` | `any` | Which destinations are reachable |
 | **Custom CIDRs** | CIDR list | — | Allowed destination ranges when mode is `custom` |
 | **Inbound access** | CIDR list | — | Restrict which client IPs may call this instance (empty = any) |
+| **Allowed hostnames** | hostname list | — | Only these target hosts are reachable (`example.com` or `*.example.com`; empty = any). Checked on every redirect hop too |
 | **Require HA auth** | bool | `true` | Also require a valid HA session |
 | **Timeout** | 30–3600 s | 300 | Default upstream timeout (overridable per-request) |
 
@@ -207,6 +209,24 @@ Each entry added through the integration UI creates one proxy instance — one U
 | `custom` | Only the CIDRs you list |
 
 Token authentication always runs before access checks — an unauthenticated caller always gets 401, never a 403 that would reveal which destinations are blocked.
+
+### What is forwarded upstream
+
+The caller's request headers are forwarded **except** hop-by-hop headers and the caller's own credentials and addressing: `Authorization`, `Cookie`, `X-HA-Access`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`. Your Home Assistant login never reaches the target. To send a credential to the target, set it explicitly with `request_header[Authorization]=…`. `Host` is derived from the target URL (including a non-default port) unless you override it. Response bodies are relayed byte for byte, so `Content-Encoding` and `Content-Length` stay correct.
+
+---
+
+## Using it safely
+
+A proxy token is a key to whatever the endpoint can reach. Assume any token you put in a dashboard, a script or a browser URL can be read by anyone who can see that config.
+
+- **One endpoint per job.** Give each use (cameras, an API, screensaver videos) its own endpoint and token, so a leak is limited to that one job.
+- **Limit destinations.** Set **Allowed hostnames** whenever you know the targets. Use **External networks only** for internet APIs and **Internal** or **Custom CIDR** for LAN devices. Leave **Allow all networks** for testing only.
+- **Keep "Require HA auth" on** wherever the client is a logged-in Home Assistant page. For `<img>`/`<video>` URLs that can't send headers, ask Home Assistant to sign the URL (`hass.callWS({type: "auth/sign_path", path, expires})`) and use the returned path. Signed URLs are bound to the exact path and query and expire. Turn HA auth off only for clients that can't log in, and then always combine it with Allowed hostnames and an Inbound allow-list.
+- **`skip_tls_checks` turns off certificate verification** for that request. Use it only for known hosts (a camera on your LAN, a vendor with a private CA), on an endpoint whose Allowed hostnames contain just those hosts. `hostname_mismatch` alone keeps chain verification. Every other value disables it.
+- **Inbound allow-list behind a reverse proxy.** The HA integration takes the client address from Home Assistant, which only believes `X-Forwarded-For` from your configured `trusted_proxies`. The standalone server ignores `X-Forwarded-For` unless the instance lists `trusted_proxies`.
+- **Rotate** a token you think has leaked (*Configure → Manage access tokens*). Repeated `401` warnings in the log mean someone is guessing.
+- **The debug endpoint** shows masked tokens and settings. Keep *Require HA auth for debug page* on.
 
 ---
 
@@ -261,6 +281,8 @@ python homie_proxy.py --config proxy_config.json --port 8080
 
 Replace `http://localhost:8123/api/homie_proxy` with `http://localhost:8080` in all examples above.
 
+Standalone instance options (in `proxy_config.json`): `tokens`, `restrict_out` (`any`/`external`/`internal`), `restrict_out_cidrs`, `restrict_in_cidrs`, `allowed_hosts`, `trusted_proxies` (reverse proxies whose `X-Forwarded-For` is believed), `timeout`, `stream_chunk_size`.
+
 ---
 
 ## Development
@@ -270,5 +292,7 @@ cd homie-proxy
 pip install pytest pytest-asyncio pytest-aiohttp aiohttp
 pytest tests/ -v
 ```
+
+Or `./run-tests.sh`, which creates its own virtualenv (works in Git Bash on Windows too).
 
 Open in VS Code and reopen in the devcontainer for a pre-configured HA instance at `http://localhost:8123`.

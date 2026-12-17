@@ -105,6 +105,101 @@ _REDACT_QS_RE = re.compile(
 )
 
 
+# Hop-by-hop headers (RFC 7230 §6.1). Content-Encoding/Content-Length are
+# relayed untouched because upstream sessions use auto_decompress=False.
+_HOP_BY_HOP = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade",
+})
+# Never relayed upstream: the caller's own credentials and addressing.
+# request_header[NAME] can still set any of these explicitly.
+_STRIP_REQUEST_HEADERS = frozenset({
+    "host", "content-length", "authorization", "cookie", "x-ha-access",
+    "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+    "x-forwarded-port", "x-forwarded-server", "forwarded", "x-real-ip",
+    "proxy-connection",
+}) | _HOP_BY_HOP
+_SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization", "x-ha-access", "set-cookie"})
+AUTO_STREAM_THRESHOLD = 1024 * 1024
+_STREAM_CONTENT_TYPES = (
+    "video/", "audio/", "multipart/x-mixed-replace", "text/event-stream",
+    "application/vnd.apple.mpegurl", "application/x-mpegurl",
+    "application/octet-stream",
+)
+
+
+def host_matches(hostname: str, patterns: List[str]) -> bool:
+    """Exact (``a.example.com``) or wildcard-subdomain (``*.example.com``)
+    hostname match, case-insensitive, trailing dot ignored."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    for raw in patterns:
+        pat = (raw or "").strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if pat.startswith("*."):
+            if host.endswith(pat[1:]) and len(host) > len(pat) - 1:
+                return True
+        elif host == pat:
+            return True
+    return False
+
+
+def build_upstream_headers(inbound, qp: Dict[str, List[str]]) -> Dict[str, str]:
+    """Inbound headers minus hop-by-hop / caller credentials, then
+    request_header[NAME] overrides. Host is left to aiohttp (correct port)
+    unless overridden; Accept-Encoding defaults to identity because bodies
+    are relayed raw."""
+    headers: Dict[str, str] = {}
+    for k, v in inbound.items():
+        if k.lower() not in _STRIP_REQUEST_HEADERS:
+            headers[k] = v
+    if not any(k.lower() == "accept-encoding" for k in headers):
+        headers["Accept-Encoding"] = "identity"
+    for key, values in qp.items():
+        if key.startswith("request_header[") and key.endswith("]"):
+            name = key[15:-1]
+            for existing in [k for k in headers if k.lower() == name.lower()]:
+                del headers[existing]
+            headers[name] = values[0]
+    if not any(k.lower() == "user-agent" for k in headers):
+        headers["User-Agent"] = ""
+    return headers
+
+
+def filter_response_headers(upstream_headers, qp: Dict[str, List[str]], *, buffered: bool) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for k, v in upstream_headers.items():
+        lk = k.lower()
+        if lk in _HOP_BY_HOP or (buffered and lk == "content-length"):
+            continue
+        out[k] = v
+    for key, values in qp.items():
+        if key.startswith("response_header[") and key.endswith("]"):
+            out[key[16:-1]] = values[0]
+    return out
+
+
+def should_auto_stream(resp, method: str) -> bool:
+    """Stream large / unknown-length / partial / media responses instead of
+    reading them into memory."""
+    if method == "HEAD":
+        return False
+    if resp.status == 206:
+        return True
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if any(ctype.startswith(t) for t in _STREAM_CONTENT_TYPES):
+        return True
+    length = resp.headers.get("Content-Length")
+    if length is None:
+        return "chunked" in (resp.headers.get("Transfer-Encoding") or "").lower()
+    try:
+        return int(length) > AUTO_STREAM_THRESHOLD
+    except ValueError:
+        return True
+
+
 def _redact_url(url: str) -> str:
     if not url:
         return url
@@ -284,17 +379,20 @@ def create_ssl_context(skip_tls_checks: List[str]) -> Optional[ssl.SSLContext]:
         ssl_context.verify_mode = ssl.CERT_NONE
         return ssl_context
     
-    # Handle specific TLS error types
+    # Handle specific TLS error types. CERT_NONE is only legal once
+    # check_hostname is off (setting it first raises ValueError, which used to
+    # surface as a 500 for skip_tls_checks=self_signed / cert_authority /
+    # expired_cert).
+    checks = [c.lower() for c in skip_tls_checks]
     modified = False
-    if any(check in skip_tls_checks for check in ['expired_cert', 'self_signed', 'cert_authority']):
+    if any(check in checks for check in ['expired_cert', 'self_signed', 'cert_authority', 'hostname_mismatch']):
+        ssl_context.check_hostname = False
+        modified = True
+    if any(check in checks for check in ['expired_cert', 'self_signed', 'cert_authority']):
         ssl_context.verify_mode = ssl.CERT_NONE
         modified = True
     
-    if 'hostname_mismatch' in skip_tls_checks:
-        ssl_context.check_hostname = False
-        modified = True
-    
-    if 'weak_cipher' in skip_tls_checks:
+    if 'weak_cipher' in checks:
         ssl_context.set_ciphers('ALL:@SECLEVEL=0')
         modified = True
     
@@ -322,7 +420,7 @@ async def get_shared_session() -> aiohttp.ClientSession:
             use_dns_cache=True,
             ttl_dns_cache=int(DNS_CACHE_TTL),
         )
-        _shared_session = aiohttp.ClientSession(connector=connector)
+        _shared_session = aiohttp.ClientSession(connector=connector, auto_decompress=False)
     return _shared_session
 
 
@@ -350,9 +448,20 @@ async def _get_ssl_session(key: str, ctx: ssl.SSLContext) -> aiohttp.ClientSessi
                 ssl=ctx,
                 use_dns_cache=True,
                 ttl_dns_cache=int(DNS_CACHE_TTL),
-            )
+            ),
+            auto_decompress=False,
         )
     return _ssl_sessions[key]
+
+
+def _parse_skip_tls(query_params: dict) -> List[str]:
+    """Normalise ?skip_tls_checks= (``true``/``1``/``yes`` mean ``all``)."""
+    raw = (query_params.get('skip_tls_checks') or [''])[0].lower()
+    if not raw:
+        return []
+    if raw in ('true', '1', 'yes'):
+        return ['all']
+    return [c.strip() for c in raw.split(',') if c.strip()]
 
 
 def _get_cached_ssl_context(skip_tls_checks: List[str]) -> Optional[ssl.SSLContext]:
@@ -415,77 +524,6 @@ async def build_websocket_proxy_setup(proxy_instance: 'ProxyInstance', request_d
         return {'success': False, 'error': f"WebSocket setup error: {e}", 'status': 500}
 
 
-async def handle_streaming_request(
-    request: web.Request,
-    target_url: str,
-    req_headers: dict,
-    query_params: dict,
-    timeout_default: int,
-    chunk_size_default: int = DEFAULT_STREAM_CHUNK_SIZE,
-) -> web.StreamResponse:
-    """Pipe an upstream response through to the client without buffering.
-    Used for live MJPEG, HLS playlists, or any long-running stream that
-    `async_proxy_request`'s `await response.read()` would deadlock on.
-
-    Smoothness considerations (see HA proxy.py for full discussion):
-
-      * Default ``chunk_size_default = 0`` → uses ``iter_any()`` which yields
-        as bytes arrive, no accumulation. Critical for MJPEG: a fixed-size
-        bucket coalesces frames and produces choppy playback.
-      * ``TCP_NODELAY`` is set on the inbound socket so per-frame writes
-        flush immediately (avoids ~40 ms Nagle/delayed-ACK stalls).
-      * Per-request override via ``?stream_chunk_size=N`` query param.
-    """
-    timeout_param = query_params.get('timeout', [''])[0]
-    timeout_seconds = int(timeout_param) if timeout_param and timeout_param.isdigit() else timeout_default
-    # No total cap — streams run indefinitely. Time out only on idle reads.
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=timeout_seconds)
-
-    # Resolve effective chunk size: query param wins, instance default falls back.
-    raw_cs = query_params.get('stream_chunk_size', [''])[0]
-    if raw_cs and raw_cs.lstrip('-').isdigit():
-        chunk_size = max(0, int(raw_cs))
-    else:
-        chunk_size = max(0, int(chunk_size_default))
-
-    # Custom response_header[] from query string (CORS, content-type override, etc.)
-    resp_headers: Dict[str, str] = {}
-    for key, values in query_params.items():
-        if key.startswith('response_header[') and key.endswith(']'):
-            resp_headers[key[16:-1]] = values[0]
-
-    try:
-        session = await get_shared_session()
-        async with session.get(target_url, headers=req_headers, timeout=timeout) as upstream:
-            for h, v in upstream.headers.items():
-                if h.lower() not in {'connection', 'transfer-encoding', 'content-encoding'}:
-                    resp_headers.setdefault(h, v)
-
-            # Inbound TCP_NODELAY before prepare() so the very first frame
-            # of the response also flushes immediately.
-            _disable_nagle(request)
-
-            stream_resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
-            await stream_resp.prepare(request)
-
-            if chunk_size > 0:
-                iterator = upstream.content.iter_chunked(chunk_size)
-            else:
-                # Low-latency mode — yields whatever the socket has right now.
-                iterator = upstream.content.iter_any()
-
-            async for chunk in iterator:
-                if chunk:
-                    await stream_resp.write(chunk)
-            await stream_resp.write_eof()
-            return stream_resp
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        return web.Response(status=502, text=f"Stream error: {e}")
-    except Exception as e:  # pragma: no cover
-        print(f"Streaming proxy error: {e}")
-        return web.Response(status=500, text=f"Stream error: {e}")
-
-
 async def _do_proxied_request(session, method, target_url, headers, body,
                               follow_redirects, timeout, query_params,
                               proxy_instance=None):
@@ -505,7 +543,11 @@ async def _do_proxied_request(session, method, target_url, headers, body,
     needs_manual = (
         follow_redirects
         and proxy_instance is not None
-        and getattr(proxy_instance, 'restrict_out', 'both') not in ('both', 'any')
+        and (
+            getattr(proxy_instance, 'restrict_out', 'both') not in ('both', 'any')
+            or bool(getattr(proxy_instance, 'restrict_out_cidrs', None))
+            or bool(getattr(proxy_instance, 'allowed_hosts', None))
+        )
     )
 
     if needs_manual:
@@ -528,15 +570,7 @@ async def _do_proxied_request(session, method, target_url, headers, body,
     for attempt in range(2):
         try:
             async with session.request(**request_kwargs) as response:
-                response_header = {}
-                excluded_response_header = {'connection', 'transfer-encoding', 'content-encoding'}
-                for header, value in response.headers.items():
-                    if header.lower() not in excluded_response_header:
-                        response_header[header] = value
-                for key, values in query_params.items():
-                    if key.startswith('response_header[') and key.endswith(']'):
-                        header_name = key[16:-1]
-                        response_header[header_name] = values[0]
+                response_header = filter_response_headers(response.headers, query_params, buffered=True)
                 response_data = await response.read()
                 return {
                     'success': True,
@@ -563,8 +597,6 @@ async def _do_proxied_request_with_revalidation(
     current_url = target_url
     current_method = method
     current_body = body
-    excluded_response_header = {'connection', 'transfer-encoding', 'content-encoding'}
-
     for _hop in range(MAX_REDIRECT_HOPS + 1):
         if current_url in seen:
             _LOGGER.warning(
@@ -583,13 +615,7 @@ async def _do_proxied_request_with_revalidation(
 
         async with session.request(**request_kwargs) as response:
             if not (300 <= response.status < 400):
-                response_header = {
-                    h: v for h, v in response.headers.items()
-                    if h.lower() not in excluded_response_header
-                }
-                for key, values in query_params.items():
-                    if key.startswith('response_header[') and key.endswith(']'):
-                        response_header[key[16:-1]] = values[0]
+                response_header = filter_response_headers(response.headers, query_params, buffered=True)
                 return {
                     'success': True,
                     'status': response.status,
@@ -599,10 +625,7 @@ async def _do_proxied_request_with_revalidation(
 
             location = response.headers.get('Location')
             if not location:
-                response_header = {
-                    h: v for h, v in response.headers.items()
-                    if h.lower() not in excluded_response_header
-                }
+                response_header = filter_response_headers(response.headers, query_params, buffered=True)
                 return {
                     'success': True,
                     'status': response.status,
@@ -645,16 +668,8 @@ async def async_proxy_request(proxy_instance: 'ProxyInstance', request_data: dic
         target_url = request_data['target_url']
 
         # Configure TLS/SSL settings (contexts are cached by configuration key).
-        skip_tls_checks_param = query_params.get('skip_tls_checks', [''])
-        skip_tls_checks: List[str] = []
-        ssl_context = None
-        if skip_tls_checks_param[0]:
-            skip_tls_value = skip_tls_checks_param[0].lower()
-            if skip_tls_value in ['true', '1', 'yes']:
-                skip_tls_checks = ['all']
-            else:
-                skip_tls_checks = [s.strip().lower() for s in skip_tls_value.split(',')]
-            ssl_context = _get_cached_ssl_context(skip_tls_checks)
+        skip_tls_checks = _parse_skip_tls(query_params)
+        ssl_context = _get_cached_ssl_context(skip_tls_checks)
 
         # Configure redirect following
         follow_redirects_param = query_params.get('follow_redirects', ['false'])
@@ -668,7 +683,6 @@ async def async_proxy_request(proxy_instance: 'ProxyInstance', request_data: dic
             timeout_seconds = proxy_instance.timeout
 
         timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        print(f"Using timeout: {timeout_seconds}s for request")
 
         # SSL-skip requests use a cached per-config session so TCP connections
         # are pooled across requests (not created and torn down every time).
@@ -684,11 +698,11 @@ async def async_proxy_request(proxy_instance: 'ProxyInstance', request_data: dic
             proxy_instance=proxy_instance,
         )
 
+    except asyncio.TimeoutError:  # before ClientError: ServerTimeoutError is both
+        return {'success': False, 'error': "Gateway Timeout", 'status': 504}
+
     except aiohttp.ClientError as e:
         return {'success': False, 'error': f"Bad Gateway: {str(e)}", 'status': 502}
-
-    except asyncio.TimeoutError:
-        return {'success': False, 'error': "Gateway Timeout", 'status': 504}
 
     except Exception as e:
         print(f"Async proxy request error: {e}")
@@ -701,14 +715,20 @@ class ProxyInstance:
     def __init__(self, name: str, config: Dict):
         self.name = name
         self.restrict_out = config.get('restrict_out', 'both')  # external, internal, both, custom
-        self.restrict_out_cidrs = [ipaddress.ip_network(cidr) for cidr in config.get('restrict_out_cidrs', [])]
+        self.restrict_out_cidrs = [ipaddress.ip_network(cidr, strict=False) for cidr in config.get('restrict_out_cidrs', [])]
         # Tokens stored as a list (not set) so iteration order is stable for
         # constant-time comparison. The bytes form is cached so we don't
         # re-encode on every request.
         self.tokens = list(config.get('tokens', []))
         self._token_bytes = [t.encode('utf-8') for t in self.tokens]
-        self.restrict_in_cidrs = [ipaddress.ip_network(cidr) for cidr in config.get('restrict_in_cidrs', [])]
+        self.restrict_in_cidrs = [ipaddress.ip_network(cidr, strict=False) for cidr in config.get('restrict_in_cidrs', [])]
         self.timeout = config.get('timeout', 300)
+        # Optional hostname allow-list (exact or *.domain); empty = no limit.
+        self.allowed_hosts = [h for h in config.get('allowed_hosts', []) if h and str(h).strip()]
+        # Reverse proxies whose X-Forwarded-For may be believed. Empty (the
+        # default) means X-Forwarded-For is ignored and the socket peer is
+        # the client — otherwise anyone could spoof past restrict_in_cidrs.
+        self.trusted_proxies = [ipaddress.ip_network(c, strict=False) for c in config.get('trusted_proxies', [])]
         # 0 → iter_any() (low-latency, recommended for live streams).
         # >0 → iter_chunked(N) — trades latency for fewer event-loop wakeups.
         self.stream_chunk_size = max(0, int(config.get('stream_chunk_size', DEFAULT_STREAM_CHUNK_SIZE)))
@@ -787,6 +807,9 @@ class ProxyInstance:
             if not hostname:
                 return False
 
+            if self.allowed_hosts and not host_matches(hostname, self.allowed_hosts):
+                return False
+
             try:
                 target_ip = ipaddress.ip_address(hostname)
                 return self._check_ip(target_ip)
@@ -837,22 +860,39 @@ class HomieProxyRequestHandler:
         self.proxy_instance = proxy_instance
     
     def log_message(self, format_str, *args):
-        """Log a message with timestamp"""
+        """Log a message with timestamp.
+
+        Only %-formats when args are given: messages routinely embed URLs,
+        and a percent-encoded URL (``%20``, ``%5B``) used to raise inside
+        ``format_str % ()`` and turn the whole request into a 500."""
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        print(f"[{timestamp}] {format_str % args}")
+        msg = format_str % args if args else format_str
+        print(f"[{timestamp}] {msg}")
     
     def get_client_ip(self, request: web.Request) -> str:
-        """Get the real client IP address"""
-        # Check for forwarded headers first
-        forwarded_for = request.headers.get('X-Forwarded-For')
-        if forwarded_for:
-            return forwarded_for.split(',')[0].strip()
-        
-        real_ip = request.headers.get('X-Real-IP')
-        if real_ip:
-            return real_ip
-        
-        return request.remote or '127.0.0.1'
+        """The client IP used for restrict_in_cidrs.
+
+        The socket peer, unless that peer is one of the instance's
+        ``trusted_proxies``: then walk X-Forwarded-For from the right and
+        return the first address that is not itself a trusted proxy.
+        """
+        remote = request.remote or ''
+        trusted = getattr(self.proxy_instance, 'trusted_proxies', [])
+
+        def is_trusted(ip: str) -> bool:
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError:
+                return False
+            return any(addr in net for net in trusted)
+
+        if not trusted or not is_trusted(remote):
+            return remote
+        chain = [p.strip() for p in request.headers.get('X-Forwarded-For', '').split(',') if p.strip()]
+        for hop in reversed(chain):
+            if not is_trusted(hop):
+                return hop
+        return remote
     
     def is_websocket_request(self, request: web.Request) -> bool:
         """True when the incoming request looks like a WS upgrade handshake."""
@@ -929,6 +969,101 @@ class HomieProxyRequestHandler:
                 await ws.close(message=f"Connection error: {e}".encode())
 
         return ws
+
+    async def _proxy_http(
+        self, request: web.Request, method: str, target_url: str,
+        headers: Dict[str, str], body: Optional[bytes], query_params: dict,
+    ) -> web.StreamResponse:
+        """Forward one HTTP request and relay the reply.
+
+        Small replies are buffered (so a stale keep-alive socket can be
+        retried once). Large, unknown-length, partial (206) and media
+        replies are streamed chunk by chunk — see ``should_auto_stream`` —
+        and ``?stream=1`` forces streaming. Timeouts bound connecting and
+        each read, not the whole transfer, so long videos aren't cut off.
+        """
+        inst = self.proxy_instance
+        skip_tls = _parse_skip_tls(query_params)
+        ssl_context = _get_cached_ssl_context(skip_tls)
+        if ssl_context is not None:
+            session = await _get_ssl_session(",".join(sorted(skip_tls)), ssl_context)
+        else:
+            session = await get_shared_session()
+
+        follow = query_params.get('follow_redirects', ['false'])[0].lower() in ('true', '1', 'yes')
+        raw_t = query_params.get('timeout', [''])[0]
+        timeout_secs = int(raw_t) if raw_t.isdigit() else inst.timeout
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=timeout_secs, sock_read=timeout_secs)
+        force_stream = query_params.get('stream', [''])[0] == '1'
+
+        try:
+            if follow and not force_stream:
+                # Delegates to the buffered path, which re-validates every
+                # redirect hop when the instance restricts destinations.
+                result = await _do_proxied_request(
+                    session, method, target_url, headers, body, True,
+                    timeout, query_params, proxy_instance=inst,
+                )
+                if not result['success']:
+                    return self.send_error_response(result.get('status', 500), result['error'], query_params)
+                return web.Response(body=result['data'], status=result['status'], headers=result['headers'])
+
+            kwargs = {'method': method, 'url': target_url, 'headers': headers,
+                      'allow_redirects': False, 'timeout': timeout}
+            if body is not None:
+                kwargs['data'] = body
+            attempts = 1 if force_stream else 2
+            for attempt in range(attempts):
+                try:
+                    async with session.request(**kwargs) as upstream:
+                        stream_this = force_stream or should_auto_stream(upstream, method)
+                        resp_headers = filter_response_headers(
+                            upstream.headers, query_params, buffered=not stream_this,
+                        )
+                        if stream_this:
+                            return await self._relay_stream(request, upstream, resp_headers, query_params, target_url)
+                        data = await upstream.read()
+                        self.log_message(f"  < {upstream.status}, {len(data)} bytes")
+                        return web.Response(body=data, status=upstream.status, headers=resp_headers)
+                except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as e:
+                    if attempt + 1 >= attempts:
+                        raise
+                    _LOGGER.debug("Retrying after stale-connection error: %s", e)
+            raise RuntimeError("request loop exited without a response")
+        # TimeoutError first: aiohttp's ServerTimeoutError subclasses both.
+        except asyncio.TimeoutError:
+            return self.send_error_response(504, "Gateway Timeout", query_params)
+        except aiohttp.ClientError as e:
+            return self.send_error_response(502, f"Bad Gateway: {e}", query_params)
+        except ConnectionError:
+            # The client hung up (video seek, closed tab) - nothing to send.
+            _LOGGER.debug("Client disconnected before the response was sent")
+            return web.Response(status=499)
+
+    async def _relay_stream(self, request, upstream, resp_headers, query_params, target_url) -> web.StreamResponse:
+        """Pipe *upstream* to the client. After prepare() no other response
+        can be sent, so errors end the stream; a client that disconnects
+        (video seek, closed tab) is routine."""
+        _disable_nagle(request)
+        stream_resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
+        raw_cs = query_params.get('stream_chunk_size', [''])[0]
+        chunk_size = max(0, int(raw_cs)) if raw_cs.lstrip('-').isdigit() else self.proxy_instance.stream_chunk_size
+        iterator = upstream.content.iter_chunked(chunk_size) if chunk_size > 0 else upstream.content.iter_any()
+        total = 0
+        try:
+            await stream_resp.prepare(request)
+            async for chunk in iterator:
+                if chunk:
+                    await stream_resp.write(chunk)
+                    total += len(chunk)
+            await stream_resp.write_eof()
+        except ConnectionError:
+            _LOGGER.debug("Client went away after %d bytes from %s", total, _redact_url(target_url))
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            _LOGGER.warning("Upstream stream from %s ended early after %d bytes: %s",
+                            _redact_url(target_url), total, e)
+        self.log_message(f"  < {upstream.status}, streamed {total} bytes")
+        return stream_resp
 
     def send_error_response(self, code: int, message: str, query_params: Optional[dict] = None) -> web.Response:
         """Send an error response. Replays any `response_header[X]=Y` query params
@@ -1022,150 +1157,27 @@ class HomieProxyRequestHandler:
 
             self.log_message(f"Target URL allowed: {_redact_url(target_url)}")
 
-            # Get request body
-            body = None
-            if request.can_read_body:
-                body = await request.read()
-            
-            # Prepare headers - start with original headers from client
-            headers = dict(request.headers)
-            
-            # Remove aiohttp-specific headers that shouldn't be forwarded
-            excluded_headers = {
-                'host'  # Will be set properly below
-            }
-            for header in excluded_headers:
-                headers.pop(header, None)
-            
-            # Check if Host header was provided via request_header[Host] parameter
-            host_header_override = None
-            for key, values in query_params.items():
-                if key.startswith('request_header[') and key.endswith(']'):
-                    header_name = key[15:-1]  # Remove 'request_header[' and ']'
-                    if header_name.lower() == 'host':
-                        host_header_override = values[0]
-                    else:
-                        headers[header_name] = values[0]
-            
-            # Handle Host header logic AFTER custom headers so override takes precedence
-            if host_header_override:
-                # Use explicit override
-                headers['Host'] = host_header_override
-                self.log_message(f"Host header override set to: {host_header_override}")
-            elif original_hostname:
-                # Check if the hostname is an IP address
-                try:
-                    ipaddress.ip_address(original_hostname)
-                    # It's an IP address - don't set Host header
-                    headers.pop('Host', None)
-                    self.log_message(f"Target is IP address ({original_hostname}) - no Host header set")
-                except ValueError:
-                    # It's a hostname - set Host header to hostname only (no port)
-                    headers['Host'] = original_hostname
-                    self.log_message(f"Set Host header to hostname: {headers['Host']}")
-            
-            # Always ensure User-Agent is explicitly set (use blank if none provided)
-            user_agent_set = False
-            for header_name in headers.keys():
-                if header_name.lower() == 'user-agent':
-                    user_agent_set = True
-                    break
-            
-            if not user_agent_set:
-                headers['User-Agent'] = ''
-                self.log_message("Setting blank User-Agent (no User-Agent provided)")
-            else:
-                self.log_message(f"User-Agent already provided: {headers.get('User-Agent', headers.get('user-agent', 'NOT FOUND'))}")
-            
-            # Prepare request data for async proxy
-            request_data = {
-                'client_ip': client_ip,
-                'method': method,
-                'query_params': query_params,
-                'headers': headers,
-                'body': body,
-                'target_url': target_url
-            }
-            
-            # Log the request
-            self.log_message(f"REQUEST to {target_url}")
-            self.log_message(f"Request method: {method}")
-            if headers:
-                self.log_message("Request headers being sent to target:")
-                for header_name, header_value in headers.items():
-                    # Truncate very long header values for readability
-                    if len(str(header_value)) > 100:
-                        display_value = str(header_value)[:97] + "..."
-                    else:
-                        display_value = header_value
-                    self.log_message(f"  {header_name}: {display_value}")
-            else:
-                self.log_message("No custom headers being sent to target")
-            
+            body = await request.read() if request.can_read_body else None
+            headers = build_upstream_headers(request.headers, query_params)
+
+            self.log_message(f"{method} {_redact_url(target_url)}")
+            for header_name, header_value in headers.items():
+                shown = "***" if header_name.lower() in _SENSITIVE_HEADERS else str(header_value)
+                if len(shown) > 100:
+                    shown = shown[:97] + "..."
+                self.log_message(f"  > {header_name}: {shown}")
             if body:
-                body_size = len(body)
-                if body_size > 1024:
-                    self.log_message(f"Request body: {body_size} bytes")
-                else:
-                    self.log_message(f"Request body: {body_size} bytes - {body[:100]}{b'...' if len(body) > 100 else b''}")
-            
+                self.log_message(f"  request body: {len(body)} bytes")
+
             # WebSocket upgrade — handshake on the inbound connection and
             # bidirectionally relay frames to/from the upstream WS server.
             if self.is_websocket_request(request):
-                self.log_message(f"WebSocket upgrade request detected for {target_url}")
                 return await self.handle_websocket_request(
                     request, target_url, headers, query_params,
                 )
 
-            # Streaming mode (?stream=1): pipe upstream response chunks straight
-            # to the client without buffering. Required for live MJPEG, HLS
-            # playlists, and anything else where waiting for `await response.read()`
-            # would never return.
-            if method == 'GET' and query_params.get('stream', [''])[0] == '1':
-                self.log_message(f"Streaming mode for {target_url}")
-                return await handle_streaming_request(
-                    request, target_url, headers, query_params,
-                    self.proxy_instance.timeout,
-                    self.proxy_instance.stream_chunk_size,
-                )
+            return await self._proxy_http(request, method, target_url, headers, body, query_params)
 
-            # Make the async proxy request
-            response_data = await async_proxy_request(self.proxy_instance, request_data)
-            
-            if not response_data['success']:
-                return self.send_error_response(
-                    response_data.get('status', 500),
-                    response_data['error'],
-                    query_params,
-                )
-            
-            # Log the response
-            self.log_message(f"RESPONSE from {target_url}")
-            self.log_message(f"Response status: {response_data['status']}")
-            if response_data['headers']:
-                self.log_message("Response headers received from target:")
-                for header_name, header_value in response_data['headers'].items():
-                    # Truncate very long header values for readability
-                    if len(str(header_value)) > 100:
-                        display_value = str(header_value)[:97] + "..."
-                    else:
-                        display_value = header_value
-                    self.log_message(f"  {header_name}: {display_value}")
-            else:
-                self.log_message("No response headers received from target")
-            
-            # Create and return response
-            response = web.Response(
-                body=response_data['data'],
-                status=response_data['status'],
-                headers=response_data['headers']
-            )
-            
-            data_size = len(response_data['data'])
-            self.log_message(f"Returned response: {data_size} bytes")
-            
-            return response
-            
         except Exception as e:
             self.log_message(f"Proxy error: {e}")
             # `query_params` may or may not have been parsed before the exception;

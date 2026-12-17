@@ -250,6 +250,9 @@ def test_should_auto_stream_rules():
         assert mod.should_auto_stream(R(**{"Content-Length": str(5 * 1024 * 1024)}), "GET")
         assert not mod.should_auto_stream(R(**{"Content-Length": "200", "Content-Type": "application/json"}), "GET")
         assert not mod.should_auto_stream(R(**{"Content-Type": "video/mp4"}), "HEAD")
+        # No Content-Length: never buffer an unbounded body into memory.
+        assert mod.should_auto_stream(R(**{"Content-Type": "text/plain"}), "GET")
+        assert not mod.should_auto_stream(R(304), "GET")
 
 
 # ─── allowed_hosts ───────────────────────────────────────────────────────────

@@ -254,9 +254,9 @@ def should_auto_stream(resp: Any, method: str) -> bool:
         return True
     length = resp.headers.get("Content-Length")
     if length is None:
-        # No length and not chunked → body is delimited by connection close
-        # (or empty). Chunked bodies of unknown size: stream them.
-        return "chunked" in (resp.headers.get("Transfer-Encoding") or "").lower()
+        # Unknown length (chunked, or ended by the connection closing): stream it.
+        # Buffering would read an endless or huge body into memory.
+        return resp.status not in (204, 304)
     try:
         return int(length) > AUTO_STREAM_THRESHOLD
     except ValueError:

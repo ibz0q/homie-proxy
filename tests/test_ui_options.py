@@ -283,6 +283,26 @@ async def test_requires_auth_applies(ha, upstream):
     assert (await call(ha, "cams", token_of(entry), url)).status == 200
 
 
+async def test_ha_auth_401_keeps_cors_headers(ha, upstream):
+    """A browser on another origin must be able to read why it was refused.
+    HA's own 401 had no CORS headers, so fetch() reported a CORS error instead."""
+    entry, _ = await ha.add_endpoint(**{**SETUP, "requires_auth": True})
+    url = str(upstream.make_url("/echo"))
+    cors = {"response_header[Access-Control-Allow-Origin]": "*"}
+    r = await call(ha, "cams", token_of(entry), url, **cors)
+    assert r.status == 401
+    assert r.headers.get("Access-Control-Allow-Origin") == "*"
+    assert "Home Assistant authentication required" in (await r.json())["error"]
+    # Checked before the token, like HA's own check, so a bad token isn't confirmed.
+    assert (await call(ha, "cams", "wrong-token-0000000000", url, **cors)).status == 401
+    assert "Home Assistant" in (await (await call(ha, "cams", "wrong-token-0000000000", url)).json())["error"]
+    # Logged in: proxied normally.
+    assert (await call(ha, "cams", token_of(entry), url, login=True, **cors)).status == 200
+    # A removed endpoint doesn't reveal itself to callers without a login.
+    await ha.config_entries.async_remove(entry.entry_id)
+    assert (await call(ha, "cams", token_of(entry), url)).status in (401, 404)
+
+
 async def test_debug_page_auth_applies(ha):
     entry, _ = await ha.add_endpoint(**SETUP)
     assert (await ha.client.get("/api/homie_proxy/debug")).status == 401

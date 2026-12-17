@@ -21,6 +21,11 @@ from aiohttp import web
 from aiohttp.web_request import Request
 
 from homeassistant.components.http import HomeAssistantView
+
+try:
+    from homeassistant.components.http import KEY_AUTHENTICATED
+except ImportError:  # pragma: no cover - older/newer HA layouts
+    KEY_AUTHENTICATED = "ha_authenticated"
 from homeassistant.core import HomeAssistant
 
 from .cache import (
@@ -625,7 +630,13 @@ class HomieProxyView(HomeAssistantView):
         self.proxy_instance: Optional[ProxyInstance] = proxy_instance
         self.url = f"/api/homie_proxy/{proxy_instance.name}"
         self.name = f"api:homie_proxy:{proxy_instance.name}"
-        self.requires_auth = requires_auth
+        # Home Assistant login (a session or a signed URL) is checked in _handle,
+        # not by HA's view wrapper: HA's own 401 can't carry the caller's
+        # response_header[] CORS headers, so browsers reported a CORS error
+        # instead of the real reason. HA's auth middleware still validates
+        # sessions and signatures and records the result on the request.
+        self.requires_auth = False
+        self.ha_auth_required = requires_auth
         _LOGGER.info(
             "Proxy endpoint '%s' — HA auth %s",
             proxy_instance.name,
@@ -740,6 +751,18 @@ class HomieProxyView(HomeAssistantView):
     async def _handle(self, request: Request, method: str) -> web.Response:
         qp: Optional[Dict[str, List[str]]] = None
         inst = self.proxy_instance          # live value: decides 404 vs handle
+        # Home Assistant login (a session or an auth/sign_path signature), checked
+        # before anything else, as HA's own check was. Answered here so the 401
+        # carries the caller's response_header[] CORS headers.
+        if self.ha_auth_required and not request.get(KEY_AUTHENTICATED, False):
+            return self._error(
+                401,
+                "Home Assistant authentication required: open this from a "
+                "logged-in Home Assistant session, sign the URL with "
+                "auth/sign_path, or turn off 'Require Home Assistant "
+                "authentication' on this endpoint",
+                self._normalise_qp(dict(request.query)),
+            )
         if inst is None:
             # Endpoint deleted or renamed since HA started; the route can't be
             # unregistered, so answer as if it didn't exist.
@@ -1349,7 +1372,7 @@ class HomieProxyService:
         existing = views.get(url)
         if existing is not None:
             existing.proxy_instance = self.proxy_instance
-            existing.requires_auth = self.requires_auth
+            existing.ha_auth_required = self.requires_auth
             self.view = existing
         else:
             self.view = HomieProxyView(
@@ -1421,7 +1444,7 @@ class HomieProxyService:
         # Propagate HA-auth flag to the live view immediately so the middleware
         # picks it up on the next request without a full entry reload.
         if self.view is not None:
-            self.view.requires_auth = requires_auth
+            self.view.ha_auth_required = requires_auth
 
         # Propagate debug-auth change to the shared debug view if it exists.
         domain_data = self.hass.data.get(DOMAIN, {})

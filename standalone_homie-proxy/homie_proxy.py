@@ -48,6 +48,30 @@ import socket
 import os
 import time
 
+
+def _load_cache_module():
+    """homie_proxy_cache.py sits next to this file (it is a verbatim copy of
+    the HA integration's cache.py). Load it by path so this works however
+    this module itself was imported."""
+    import importlib.util
+    import sys as _sys
+    if "homie_proxy_cache" in _sys.modules:
+        return _sys.modules["homie_proxy_cache"]
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "homie_proxy_cache.py")
+    spec = importlib.util.spec_from_file_location("homie_proxy_cache", path)
+    mod = importlib.util.module_from_spec(spec)
+    _sys.modules["homie_proxy_cache"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_cache_mod = _load_cache_module()
+CacheConfigError = _cache_mod.CacheConfigError
+DiskCache = _cache_mod.DiskCache
+cache_key = _cache_mod.cache_key
+check_directory_writable = _cache_mod.check_directory_writable
+parse_cache_config = _cache_mod.parse_cache_config
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -732,6 +756,19 @@ class ProxyInstance:
         # 0 → iter_any() (low-latency, recommended for live streams).
         # >0 → iter_chunked(N) — trades latency for fewer event-loop wakeups.
         self.stream_chunk_size = max(0, int(config.get('stream_chunk_size', DEFAULT_STREAM_CHUNK_SIZE)))
+        # Optional disk cache. Invalid options raise CacheConfigError (a
+        # ValueError) so a bad config fails at startup, not on first request.
+        raw_cache = config.get('cache')
+        if isinstance(raw_cache, dict) and raw_cache.get('directory') and not os.path.isabs(
+                os.path.expanduser(str(raw_cache['directory']))):
+            raw_cache = {**raw_cache, 'directory': os.path.abspath(raw_cache['directory'])}
+        self.cache_config = parse_cache_config(
+            raw_cache, default_directory=os.path.abspath(os.path.join('homie_proxy_cache', name)),
+        )
+        self.cache: Optional[DiskCache] = None
+        if self.cache_config.enabled:
+            check_directory_writable(self.cache_config.directory)
+            self.cache = DiskCache(self.cache_config)
 
         # Backward compatibility - support old parameter names
         if 'access_mode' in config:
@@ -996,6 +1033,27 @@ class HomieProxyRequestHandler:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=timeout_secs, sock_read=timeout_secs)
         force_stream = query_params.get('stream', [''])[0] == '1'
 
+        # ── Disk cache ──
+        cache = inst.cache
+        cache_state = 'OFF'
+        key = ''
+        if cache is not None and method in ('GET', 'HEAD'):
+            if query_params.get('cache', ['1'])[0].lower() in ('0', 'false', 'no'):
+                cache_state = 'BYPASS'
+            else:
+                await cache.ensure_loaded()
+                key = cache_key(target_url, query_params)
+                meta = cache.lookup(key)
+                if meta is not None:
+                    self.log_message(f"  < cache HIT {key[:12]}")
+                    hit_headers = cache.response_headers(meta)
+                    for k, v in query_params.items():
+                        if k.startswith('response_header[') and k.endswith(']'):
+                            hit_headers[k[16:-1]] = v[0]
+                    hit_headers['X-HomieProxy-Cache'] = 'HIT'
+                    return web.FileResponse(cache.body_path(key), headers=hit_headers)
+                cache_state = 'MISS'
+
         try:
             if follow and not force_stream:
                 # Delegates to the buffered path, which re-validates every
@@ -1020,10 +1078,24 @@ class HomieProxyRequestHandler:
                         resp_headers = filter_response_headers(
                             upstream.headers, query_params, buffered=not stream_this,
                         )
+                        if cache_state != 'OFF':
+                            resp_headers['X-HomieProxy-Cache'] = cache_state
                         if stream_this:
+                            if cache_state == 'MISS' and method == 'GET':
+                                # Fetch the whole file once in the background;
+                                # later requests (and Range seeks) hit disk.
+                                fill_headers = {k: v for k, v in headers.items() if k.lower() not in (
+                                    'range', 'if-range', 'if-none-match', 'if-modified-since')}
+                                fill_headers['Accept-Encoding'] = 'identity'
+                                cache.schedule_fill(key, target_url, lambda: session.get(
+                                    target_url, headers=fill_headers, allow_redirects=False, timeout=timeout),
+                                    status=upstream.status, headers=upstream.headers)
                             return await self._relay_stream(request, upstream, resp_headers, query_params, target_url)
                         data = await upstream.read()
                         self.log_message(f"  < {upstream.status}, {len(data)} bytes")
+                        if (cache_state == 'MISS' and method == 'GET'
+                                and 'range' not in {h.lower() for h in headers}):
+                            await cache.store_bytes(key, target_url, upstream.status, upstream.headers, data)
                         return web.Response(body=data, status=upstream.status, headers=resp_headers)
                 except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as e:
                     if attempt + 1 >= attempts:
@@ -1304,7 +1376,11 @@ class HomieProxyServer:
             
             self.instances = {}
             for name, instance_config in config.get('instances', {}).items():
-                self.instances[name] = ProxyInstance(name, instance_config)
+                try:
+                    self.instances[name] = ProxyInstance(name, instance_config)
+                except CacheConfigError as e:
+                    print(f"Invalid config for instance '{name}': {e}")
+                    exit(1)
             
             print(f"Loaded {len(self.instances)} proxy instances")
             

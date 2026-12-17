@@ -22,6 +22,10 @@ from aiohttp.web_request import Request
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
+from .cache import (
+    CacheConfig, CacheConfigError, DiskCache, cache_key, check_directory_writable,
+    parse_cache_config,
+)
 from .const import DOMAIN, PRIVATE_CIDRS
 
 _LOGGER = logging.getLogger(__name__)
@@ -444,6 +448,8 @@ class ProxyInstance:
         # redirect hop, so a token that leaks from a dashboard config can
         # only reach the hosts listed here.
         self.allowed_hosts = [h for h in (allowed_hosts or []) if h and h.strip()]
+        # Optional DiskCache, attached by HomieProxyService when enabled.
+        self.cache: Optional[DiskCache] = None
         # `tokens` kept as list (constant-time compare); `_token_bytes` are the
         # bytes used by hmac.compare_digest. Stored separately so we don't
         # encode on every request.
@@ -783,6 +789,21 @@ class HomieProxyView(HomeAssistantView):
             if self._is_ws_upgrade(request):
                 return await self._handle_websocket(request, target_url, headers, qp)
 
+            # ── Disk cache ────────────────────────────────────────────────────
+            cache = self.proxy_instance.cache
+            cache_state = "OFF"
+            key = ""
+            if cache is not None and method in ("GET", "HEAD"):
+                if (qp.get("cache") or ["1"])[0].lower() in ("0", "false", "no"):
+                    cache_state = "BYPASS"
+                else:
+                    await cache.ensure_loaded()
+                    key = cache_key(target_url, qp)
+                    meta = cache.lookup(key)
+                    if meta is not None:
+                        return self._cached_response(cache, key, meta, qp)
+                    cache_state = "MISS"
+
             # ── Request body ──────────────────────────────────────────────────
             body: Optional[bytes] = None
             if method in ("POST", "PUT", "PATCH"):
@@ -852,14 +873,31 @@ class HomieProxyView(HomeAssistantView):
                         resp_headers = filter_response_headers(
                             resp.headers, qp, buffered=not stream_this,
                         )
+                        if cache_state != "OFF":
+                            resp_headers["X-HomieProxy-Cache"] = cache_state
 
                         if stream_this:
+                            if cache_state == "MISS" and method == "GET":
+                                # Fetch the whole file once in the background;
+                                # later requests (and Range seeks) hit disk.
+                                fill_headers = {
+                                    k: v for k, v in headers.items()
+                                    if k.lower() not in ("range", "if-range", "if-none-match", "if-modified-since")
+                                }
+                                fill_headers["Accept-Encoding"] = "identity"
+                                cache.schedule_fill(key, target_url, lambda: session.get(
+                                    target_url, headers=fill_headers, allow_redirects=False,
+                                    timeout=aiohttp.ClientTimeout(total=None, sock_connect=timeout_secs, sock_read=timeout_secs),
+                                ), status=resp.status, headers=resp.headers)
                             return await self._relay_stream(
                                 request, resp, resp_headers, qp, target_url,
                             )
 
                         data = await resp.read()
                         _LOGGER.debug("Response HTTP %d, %d bytes", resp.status, len(data))
+                        if (cache_state == "MISS" and method == "GET"
+                                and "range" not in {h.lower() for h in headers}):
+                            await cache.store_bytes(key, target_url, resp.status, resp.headers, data)
                         return web.Response(body=data, status=resp.status, headers=resp_headers)
 
                 except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
@@ -884,6 +922,19 @@ class HomieProxyView(HomeAssistantView):
         except Exception as exc:
             _LOGGER.error("Proxy error: %s", exc)
             return self._error(500, "Internal server error", qp)
+
+    @staticmethod
+    def _cached_response(
+        cache: DiskCache, key: str, meta: Dict[str, Any], qp: Dict[str, List[str]],
+    ) -> web.FileResponse:
+        """Serve a cache hit from disk. FileResponse handles Range / 206 and
+        HEAD itself, and reads the file in an executor."""
+        headers = cache.response_headers(meta)
+        for k, v in qp.items():
+            if k.startswith("response_header[") and k.endswith("]"):
+                headers[k[16:-1]] = v[0]
+        headers["X-HomieProxy-Cache"] = "HIT"
+        return web.FileResponse(cache.body_path(key), headers=headers)
 
     async def _relay_stream(
         self,
@@ -1133,6 +1184,11 @@ class HomieProxyDebugView(HomeAssistantView):
                         "restrict_out_cidrs": [str(c) for c in (svc.restrict_out_cidrs or [])],
                         "restrict_in_cidrs": [str(c) for c in (svc.restrict_in_cidrs or [])],
                         "allowed_hosts": list(getattr(svc, "allowed_hosts", []) or []),
+                        "cache": (
+                            svc.proxy_instance.cache.stats()
+                            if getattr(getattr(svc, "proxy_instance", None), "cache", None) is not None
+                            else {"enabled": False}
+                        ),
                         "timeout": int(svc.timeout) if svc.timeout is not None else None,
                         "stream_chunk_size": int(getattr(svc, "stream_chunk_size", 0)),
                         "requires_auth": bool(svc.requires_auth),
@@ -1201,9 +1257,11 @@ class HomieProxyService:
         stream_chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
         restrict_in: Optional[str] = None,  # legacy shim
         allowed_hosts: Optional[List[str]] = None,
+        cache: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.hass = hass
         self.allowed_hosts = list(allowed_hosts or [])
+        self.cache_config_raw = dict(cache or {})
         self.name = name
         self.tokens = tokens
         self.restrict_out = restrict_out
@@ -1230,6 +1288,7 @@ class HomieProxyService:
             stream_chunk_size=self.stream_chunk_size,
             allowed_hosts=self.allowed_hosts,
         )
+        await self._apply_cache_config(self.cache_config_raw)
 
         # Register the debug view once per HA run, tracked via hass.data so it
         # survives entry remove → re-add without attempting to re-register the URL.
@@ -1286,6 +1345,7 @@ class HomieProxyService:
         stream_chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
         restrict_in: Optional[str] = None,  # legacy shim
         allowed_hosts: Optional[List[str]] = None,
+        cache: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Update proxy policy in-place — no HTTP re-registration needed.
 
@@ -1316,6 +1376,9 @@ class HomieProxyService:
             self.proxy_instance.timeout = timeout
             self.proxy_instance.stream_chunk_size = self.stream_chunk_size
             self.proxy_instance.allowed_hosts = list(self.allowed_hosts)
+            if dict(cache or {}) != self.cache_config_raw:
+                self.cache_config_raw = dict(cache or {})
+                await self._apply_cache_config(self.cache_config_raw)
 
         # Propagate HA-auth flag to the live view immediately so the middleware
         # picks it up on the next request without a full entry reload.
@@ -1337,8 +1400,34 @@ class HomieProxyService:
             self.name, len(tokens), timeout, restrict_out, len(in_list),
         )
 
+    def default_cache_dir(self) -> str:
+        return self.hass.config.path("homie_proxy_cache", self.name)
+
+    async def _apply_cache_config(self, raw: Dict[str, Any]) -> None:
+        """(Re)build the endpoint's DiskCache. An invalid stored config is
+        logged and leaves caching off rather than breaking the endpoint."""
+        old = self.proxy_instance.cache if self.proxy_instance else None
+        if old is not None:
+            self.proxy_instance.cache = None
+            await old.close()
+        try:
+            cfg = parse_cache_config(raw, default_directory=self.default_cache_dir())
+            if not cfg.enabled:
+                return
+            await self.hass.async_add_executor_job(check_directory_writable, cfg.directory)
+        except CacheConfigError as exc:
+            _LOGGER.error("homie_proxy/%s: disk cache disabled - %s", self.name, exc)
+            return
+        cache = DiskCache(cfg)
+        await cache.ensure_loaded()
+        self.proxy_instance.cache = cache
+        _LOGGER.info("homie_proxy/%s: disk cache at %s (ttl %ss, max %s MB)",
+                     self.name, cfg.directory, cfg.ttl, cfg.max_size_mb)
+
     async def cleanup(self) -> None:
         """Remove service state. hass.data entry is cleaned up by __init__.py."""
         _LOGGER.info("Cleaning up Homie Proxy service: %s", self.name)
+        if self.proxy_instance is not None and self.proxy_instance.cache is not None:
+            await self.proxy_instance.cache.close()
         # Global session pool is closed by async_unload_entry when this is
         # the last active instance.

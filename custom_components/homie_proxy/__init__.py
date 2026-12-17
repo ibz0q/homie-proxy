@@ -97,6 +97,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             debug_requires_auth=debug_requires_auth,
             stream_chunk_size=stream_chunk_size,
             allowed_hosts=cfg["allowed_hosts"],
+            cache=cfg["cache"],
         )
         
         # Store service instance
@@ -171,6 +172,7 @@ async def async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None
         debug_requires_auth=debug_requires_auth,
         stream_chunk_size=cfg["stream_chunk_size"],
         allowed_hosts=cfg["allowed_hosts"],
+        cache=cfg["cache"],
     )
 
     instance_data["config"] = entry.data

@@ -18,6 +18,7 @@ A configurable HTTP reverse proxy for Home Assistant. Lets browser-based clients
 | `follow_redirects` | | Set to `true` to follow 3xx redirects (default: pass them back) |
 | `skip_tls_checks` | | Comma-separated TLS checks to skip |
 | `cors_preflight` | | Set to `1` to short-circuit an OPTIONS preflight with a 204 |
+| `cache` | | Set to `0` to skip the disk cache for this request (when the instance has one) |
 | `stream` | | Set to `1` to force streaming. Large (> 1 MB), unknown-length, `206` and media responses are streamed automatically |
 | `request_header[NAME]` | | Inject a header into the upstream request |
 | `response_header[NAME]` | | Attach a header to the response returned to the caller |
@@ -132,6 +133,29 @@ curl "http://localhost:8123/api/homie_proxy/my-route?token=abc-123&url=http://19
      --output -
 ```
 
+### Disk cache
+
+Off by default. Turn it on per endpoint (*Configure → Disk cache*, or `cache` in the standalone config) to keep copies of downloads on disk, so repeat requests (screensaver videos, camera snapshots, firmware files) don't download them again.
+
+| Option | Default | Valid values |
+|--------|---------|--------------|
+| `enabled` | `false` | `true` / `false` |
+| `directory` | HA: `<config>/homie_proxy_cache/<name>` · standalone: `./homie_proxy_cache/<name>` | Absolute path (standalone also accepts a path relative to the working directory). Created if missing and must be writable; not a file-system root |
+| `ttl` | `86400` (1 day) | 1 – 31536000 seconds. Older copies are fetched again |
+| `max_size_mb` | `2048` | 1 – 1048576. Least-recently-used copies are deleted beyond this |
+| `max_file_mb` | `1024` (or `max_size_mb` if lower) | 1 – `max_size_mb`. Bigger replies pass through but are not stored |
+
+Invalid values are rejected: the options form shows the error, and the standalone server refuses to start with a message such as `cache.ttl must be between 1 and 31536000`. Unknown keys (typos like `tll`) are errors too.
+
+What happens:
+
+- Only `GET`/`HEAD` replies with status `200` are stored. Replies with `Cache-Control: no-store` or `private`, `Set-Cookie`, or a `Content-Encoding` are never stored.
+- A small reply is stored as it passes through. A large or streamed one (video) is downloaded once more in the background, in full, while the first viewer streams it. After that, every request, including `Range` seeks, is answered from disk.
+- Every reply says what happened in `X-HomieProxy-Cache`: `HIT`, `MISS` or `BYPASS`.
+- The token, HA auth and inbound checks still run on a hit. The cache key is the target URL plus any `request_header[...]` values, so different tokens share one copy and `response_header[...]` overrides apply to hits too.
+- The cache only ever creates or deletes its own files (`<sha256>.bin`/`.json` and `.tmp/`). Pointing it at a folder that holds other files never deletes them. A fill is skipped when less than 512 MB of disk would be left.
+- Files are stored as plain copies on disk. Don't cache responses you wouldn't want readable by anyone with access to that directory.
+
 ### WebSocket
 
 ```bash
@@ -198,6 +222,7 @@ Each entry added through the integration UI creates one proxy instance — one U
 | **Allowed hostnames** | hostname list | — | Only these target hosts are reachable (`example.com` or `*.example.com`; empty = any). Checked on every redirect hop too |
 | **Require HA auth** | bool | `true` | Also require a valid HA session |
 | **Timeout** | 30–3600 s | 300 | Default upstream timeout (overridable per-request) |
+| **Disk cache** | see [Disk cache](#disk-cache) | off | Keep copies of downloads on disk, with TTL, directory and size limits |
 
 ### Outbound access modes
 
@@ -281,7 +306,22 @@ python homie_proxy.py --config proxy_config.json --port 8080
 
 Replace `http://localhost:8123/api/homie_proxy` with `http://localhost:8080` in all examples above.
 
-Standalone instance options (in `proxy_config.json`): `tokens`, `restrict_out` (`any`/`external`/`internal`), `restrict_out_cidrs`, `restrict_in_cidrs`, `allowed_hosts`, `trusted_proxies` (reverse proxies whose `X-Forwarded-For` is believed), `timeout`, `stream_chunk_size`.
+Standalone instance options (in `proxy_config.json`): `tokens`, `restrict_out` (`any`/`external`/`internal`), `restrict_out_cidrs`, `restrict_in_cidrs`, `allowed_hosts`, `trusted_proxies` (reverse proxies whose `X-Forwarded-For` is believed), `timeout`, `stream_chunk_size`, `cache` (see [Disk cache](#disk-cache)):
+
+```json
+{
+  "instances": {
+    "apple-tv": {
+      "tokens": ["change-me"],
+      "restrict_out": "external",
+      "allowed_hosts": ["sylvan.apple.com", "configuration.apple.com", "gist.githubusercontent.com"],
+      "cache": { "enabled": true, "directory": "/var/cache/homie-proxy/apple-tv", "ttl": 604800, "max_size_mb": 20000 }
+    }
+  }
+}
+```
+
+The standalone server is `homie_proxy.py` plus `homie_proxy_cache.py` (a verbatim copy of the integration's `cache.py`; a test fails if the two differ).
 
 ---
 

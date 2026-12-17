@@ -19,7 +19,7 @@ setup(
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/yourusername/homie-proxy",
-    py_modules=["homie_proxy"],
+    py_modules=["homie_proxy", "homie_proxy_cache"],
     classifiers=[
         "Development Status :: 4 - Beta",
         "Intended Audience :: Developers",

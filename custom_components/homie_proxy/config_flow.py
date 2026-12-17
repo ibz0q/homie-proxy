@@ -35,6 +35,10 @@ from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
+from .cache import (
+    DEFAULT_MAX_FILE_MB, DEFAULT_MAX_SIZE_MB, DEFAULT_TTL, MAX_MB, MAX_TTL,
+    CacheConfigError, check_directory_writable, parse_cache_config,
+)
 from .const import DOMAIN, DEFAULT_TIMEOUT
 
 _LOGGER = logging.getLogger(__name__)
@@ -84,6 +88,19 @@ TIMEOUT_SELECTOR = selector.NumberSelector(
 STREAM_CHUNK_SIZE_SELECTOR = selector.NumberSelector(
     selector.NumberSelectorConfig(
         min=0, max=1048576, step=1, unit_of_measurement="bytes",
+        mode=selector.NumberSelectorMode.BOX,
+    )
+)
+
+CACHE_TTL_SELECTOR = selector.NumberSelector(
+    selector.NumberSelectorConfig(
+        min=1, max=MAX_TTL, step=1, unit_of_measurement="seconds",
+        mode=selector.NumberSelectorMode.BOX,
+    )
+)
+CACHE_MB_SELECTOR = selector.NumberSelector(
+    selector.NumberSelectorConfig(
+        min=1, max=MAX_MB, step=1, unit_of_measurement="MB",
         mode=selector.NumberSelectorMode.BOX,
     )
 )
@@ -212,6 +229,8 @@ def _load_entry_data(entry_data: Dict[str, Any]) -> Dict[str, Any]:
         "timeout": int(entry_data.get("timeout", DEFAULT_TIMEOUT)),
         # 0 = low-latency (iter_any) — recommended for live streams.
         "stream_chunk_size": max(0, int(entry_data.get("stream_chunk_size", 0))),
+        # Disk cache options; validated by cache.parse_cache_config.
+        "cache": dict(entry_data.get("cache") or {}),
     }
 
 
@@ -349,7 +368,7 @@ class OptionsFlow(config_entries.OptionsFlow):
     ) -> config_entries.ConfigFlowResult:
         return self.async_show_menu(
             step_id="init",
-            menu_options=["rename", "tokens", "restrictions", "settings", "info"],
+            menu_options=["rename", "tokens", "restrictions", "settings", "cache", "info"],
         )
 
     # ── Rename ───────────────────────────────────────────────────────────────
@@ -597,6 +616,58 @@ class OptionsFlow(config_entries.OptionsFlow):
         })
         return self.async_show_form(step_id="settings", data_schema=schema)
 
+    # ── Disk cache ───────────────────────────────────────────────────────────
+
+    async def async_step_cache(
+        self, user_input: Optional[Dict[str, Any]] = None
+    ) -> config_entries.ConfigFlowResult:
+        data = self._data()
+        default_dir = self.hass.config.path("homie_proxy_cache", data["name"])
+        current = data["cache"]
+        errors: Dict[str, str] = {}
+        placeholders = {"default_directory": default_dir, "error_detail": ""}
+
+        if user_input is not None:
+            raw = {
+                "enabled": bool(user_input.get("enabled", False)),
+                "directory": (user_input.get("directory") or "").strip(),
+                "ttl": user_input.get("ttl", DEFAULT_TTL),
+                "max_size_mb": user_input.get("max_size_mb", DEFAULT_MAX_SIZE_MB),
+                "max_file_mb": user_input.get("max_file_mb", DEFAULT_MAX_FILE_MB),
+            }
+            try:
+                cfg = parse_cache_config(raw, default_directory=default_dir)
+                if cfg.enabled:
+                    await self.hass.async_add_executor_job(check_directory_writable, cfg.directory)
+            except CacheConfigError as exc:
+                errors[exc.field or "base"] = {
+                    "directory": "cache_dir_invalid",
+                    "max_file_mb": "cache_file_too_big",
+                }.get(exc.field, "cache_invalid")
+                placeholders["error_detail"] = str(exc)
+            if not errors:
+                stored = {k: v for k, v in raw.items() if k != "directory"}
+                if raw["directory"]:
+                    stored["directory"] = cfg.directory
+                for k in ("ttl", "max_size_mb", "max_file_mb"):
+                    stored[k] = int(stored[k])
+                self._persist({"cache": stored})
+                await self._reload()
+                return await self.async_step_init()
+            current = raw
+
+        schema = vol.Schema({
+            vol.Required("enabled", default=bool(current.get("enabled", False))): selector.BooleanSelector(),
+            vol.Optional("directory", description={"suggested_value": current.get("directory") or ""}): selector.TextSelector(),
+            vol.Required("ttl", default=current.get("ttl", DEFAULT_TTL)): CACHE_TTL_SELECTOR,
+            vol.Required("max_size_mb", default=current.get("max_size_mb", DEFAULT_MAX_SIZE_MB)): CACHE_MB_SELECTOR,
+            vol.Required("max_file_mb", default=current.get("max_file_mb", DEFAULT_MAX_FILE_MB)): CACHE_MB_SELECTOR,
+        })
+        return self.async_show_form(
+            step_id="cache", data_schema=schema, errors=errors,
+            description_placeholders=placeholders,
+        )
+
     # ── Read-only info ───────────────────────────────────────────────────────
 
     async def async_step_info(
@@ -681,6 +752,13 @@ class OptionsFlow(config_entries.OptionsFlow):
                 "restrict_out_cidrs": _format_list(data["restrict_out_cidrs"]) or "(none)",
                 "restrict_in_cidrs": _format_list(data["restrict_in_cidrs"]) or "(none)",
                 "allowed_hosts": ", ".join(data["allowed_hosts"]) or "(any)",
+                "cache": (
+                    "on - {d}, ttl {t}s, max {m} MB".format(
+                        d=data["cache"].get("directory") or self.hass.config.path("homie_proxy_cache", data["name"]),
+                        t=data["cache"].get("ttl", DEFAULT_TTL),
+                        m=data["cache"].get("max_size_mb", DEFAULT_MAX_SIZE_MB),
+                    ) if data["cache"].get("enabled") else "off"
+                ),
                 "requires_auth": "yes" if data["requires_auth"] else "no",
                 "debug_requires_auth": "yes" if data["debug_requires_auth"] else "**no (open)**",
                 "timeout": str(data["timeout"]),
